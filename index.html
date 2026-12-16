@@ -23,18 +23,21 @@ canvas{display:block;touch-action:none}
 <div id="toast"></div>
 <div id="ui">
   <button id="enter" disabled>Checking for VR…</button>
-  <div id="hint">🖱️ Drag the dot to throw it · drag empty space to look around · scroll = push/pull · R = call it back<br>
-  🥽 In VR: 🤏 pinch or ✊ fist to grab · let go while moving to throw · 🤏🤏 pinch both hands to call it back</div>
+  <div id="hint">🖱️ Drag a dot to throw it · drag empty space to look around · scroll = push/pull · R = call them back<br>
+  🥽 In VR: 🤏 pinch or ✊ fist to grab · let go while moving to throw · 🤏🤏 pinch both hands to call them back</div>
 </div>
 <script type="importmap">{"imports":{"three":"https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js"}}</script>
 <script type="module">
 import * as THREE from 'three';
 
 // ---------- tuning ----------
-const R = 0.05;          // dot radius (m)
-const REST = 0.86;       // bounciness
-const DRAG = 0.12;       // tiny air drag (no gravity!)
-const MAXV = 12;         // speed cap (m/s)
+const R = 0.05 / 3;      // dot radius (m) - 3x smaller
+const REST = 0.6;        // bounciness (calm)
+const DRAG = 1.0;        // air drag so hits settle down (still no gravity!)
+const MAXV = 4;          // speed cap (m/s)
+const THROW_MAX = 3.6;   // fastest throw
+const HIT_MAX = 1.2;     // fastest a hand slap can send a dot
+const DOTN = 6;          // how many dots
 
 // ---------- renderer / scene ----------
 const renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true });
@@ -166,35 +169,19 @@ function updateMeshes(frame, ref) {
 }
 const hasRoom = () => planes.size > 0 || grid.size > 0;
 
-// ---------- the rainbow dot ----------
-const dot = new THREE.Group(); scene.add(dot);
-const core = new THREE.Mesh(new THREE.SphereGeometry(R, 32, 16), new THREE.MeshBasicMaterial({ color: 0xffffff }));
-dot.add(core);
-const halo = new THREE.Sprite(new THREE.SpriteMaterial({ map: GLOW, color: 0xff0000, ...ADD }));
-halo.scale.setScalar(R * 7); dot.add(halo);
-const pos = v3(0, 1.4, -0.7), vel = v3(0.06, 0.03, 0);
-const dotCol = new THREE.Color();
-let hue = 0;
-
-// trail
-const TN = 110, tPos = new Float32Array(TN * 3), tCol = new Float32Array(TN * 3), tBase = new Float32Array(TN * 3), tAge = new Float32Array(TN).fill(9);
-let tI = 0; const lastTrail = v3(0, -9, 0);
-const tGeo = new THREE.BufferGeometry();
-tGeo.setAttribute('position', new THREE.BufferAttribute(tPos, 3));
-tGeo.setAttribute('color', new THREE.BufferAttribute(tCol, 3));
-const trail = new THREE.Points(tGeo, new THREE.PointsMaterial({ size: 0.05, map: GLOW, vertexColors: true, ...ADD }));
-trail.frustumCulled = false; scene.add(trail);
-function trailUpdate(dt) {
-  if (pos.distanceTo(lastTrail) > 0.012) {
-    lastTrail.copy(pos); tPos.set([pos.x, pos.y, pos.z], tI * 3);
-    tBase.set([dotCol.r, dotCol.g, dotCol.b], tI * 3); tAge[tI] = 0; tI = (tI + 1) % TN;
-  }
-  for (let i = 0; i < TN; i++) {
-    tAge[i] += dt; const f = Math.max(0, 1 - tAge[i] / 1.3);
-    tCol[i * 3] = tBase[i * 3] * f; tCol[i * 3 + 1] = tBase[i * 3 + 1] * f; tCol[i * 3 + 2] = tBase[i * 3 + 2] * f;
-  }
-  tGeo.attributes.position.needsUpdate = tGeo.attributes.color.needsUpdate = true;
+// ---------- the rainbow dots ----------
+const coreGeo = new THREE.SphereGeometry(R, 20, 12);
+const dots = [];
+for (let i = 0; i < DOTN; i++) {
+  const g = new THREE.Group(); scene.add(g);
+  const core = new THREE.Mesh(coreGeo, new THREE.MeshBasicMaterial({ color: 0xffffff }));
+  const halo = new THREE.Sprite(new THREE.SpriteMaterial({ map: GLOW, color: 0xff0000, ...ADD }));
+  halo.scale.setScalar(R * 9); g.add(core, halo);
+  dots.push({ i, g, core, halo, pos: v3(-0.25 + i * 0.1, 1.35 + (i % 2) * 0.06, -0.6), vel: v3(), col: new THREE.Color(), hue: 0, off: i / DOTN, holder: null });
 }
+// "current dot" (the physics helpers below work on whichever dot is selected)
+let cur = dots[0], pos = cur.pos, vel = cur.vel, dotCol = cur.col, hue = 0;
+function sel(d) { cur = d; pos = d.pos; vel = d.vel; dotCol = d.col; hue = d.hue; }
 
 // sparkle bursts
 const BN = 400, bPos = new Float32Array(BN * 3), bCol = new Float32Array(BN * 3), bBase = new Float32Array(BN * 3),
@@ -203,7 +190,7 @@ let bI = 0;
 const bGeo = new THREE.BufferGeometry();
 bGeo.setAttribute('position', new THREE.BufferAttribute(bPos, 3));
 bGeo.setAttribute('color', new THREE.BufferAttribute(bCol, 3));
-const bursts = new THREE.Points(bGeo, new THREE.PointsMaterial({ size: 0.035, map: GLOW, vertexColors: true, ...ADD }));
+const bursts = new THREE.Points(bGeo, new THREE.PointsMaterial({ size: 0.02, map: GLOW, vertexColors: true, ...ADD }));
 bursts.frustumCulled = false; scene.add(bursts);
 const _c = new THREE.Color();
 function burst(p, n, speed, rainbow = true, gold = false) {
@@ -244,7 +231,7 @@ function rippleUpdate(dt) {
   for (const r of ripples) {
     if (!r.visible) continue; r.userData.t += dt; const k = r.userData.t / 0.7;
     if (k >= 1) { r.visible = false; continue; }
-    r.scale.setScalar(0.03 + k * 0.32); r.material.opacity = (1 - k) * 0.9;
+    r.scale.setScalar(0.01 + k * 0.12); r.material.opacity = (1 - k) * 0.9;
   }
 }
 
@@ -328,34 +315,52 @@ function makeCtrlVis() {
 const states = {}; // key -> grabber state
 function getState(key) {
   return states[key] || (states[key] = {
-    key, present: false, kind: 'hand', J: Array.from({ length: 25 }, () => v3()), rad: new Float32Array(25),
-    pinch: false, fist: false, active: false, wasActive: false, point: v3(), palm: v3(), vel: v3(), hist: [], cool: 0,
+    key, present: false, kind: 'hand', J: Array.from({ length: 25 }, () => v3()), JP: Array.from({ length: 25 }, () => v3()),
+    JV: Array.from({ length: 25 }, () => v3()), rad: new Float32Array(25), mats: new Float32Array(25 * 16), spaces: null, src: null,
+    pinch: false, fist: false, active: false, point: v3(), palm: v3(), palmV: v3(), vel: v3(), hist: [], cool: 0, lastT: 0,
     hv: makeHandVis(), cv: makeCtrlVis(),
   });
 }
-const _m4 = new THREE.Matrix4(), _q = new THREE.Quaternion(), _s = v3();
+const _m4 = new THREE.Matrix4(), _q = new THREE.Quaternion(), _s = v3(), _t = v3();
 function trackVel(s, now) {
   s.hist.push({ p: s.point.clone(), t: now });
-  while (s.hist.length > 2 && now - s.hist[0].t > 0.09) s.hist.shift();
+  while (s.hist.length > 2 && now - s.hist[0].t > 0.08) s.hist.shift();
   const a = s.hist[0], b = s.hist[s.hist.length - 1];
   if (b.t - a.t > 0.005) s.vel.subVectors(b.p, a.p).divideScalar(b.t - a.t); else s.vel.set(0, 0, 0);
 }
-function readHand(s, src, frame, ref) {
-  for (let i = 0; i < 25; i++) {
-    const js = src.hand.get(JOINTS[i]); const jp = js && frame.getJointPose(js, ref);
-    if (!jp) return false;
-    const p = jp.transform.position; s.J[i].set(p.x, p.y, p.z); s.rad[i] = jp.radius || 0.008;
+function readHand(s, src, frame, ref, now) {
+  // all 25 joints in ONE call, all from the same instant = more accurate, less jitter
+  if (s.src !== src) { s.src = src; s.spaces = JOINTS.map(n => src.hand.get(n)); s.lastT = 0; }
+  let ok = false;
+  if (frame.fillPoses && frame.fillJointRadii && s.spaces.every(Boolean)) {
+    try { ok = frame.fillPoses(s.spaces, ref, s.mats) && frame.fillJointRadii(s.spaces, s.rad); } catch (e) { ok = false; }
+    if (ok) for (let i = 0; i < 25; i++) s.J[i].set(s.mats[i * 16 + 12], s.mats[i * 16 + 13], s.mats[i * 16 + 14]);
+  }
+  if (!ok) {
+    for (let i = 0; i < 25; i++) {
+      const jp = s.spaces[i] && frame.getJointPose(s.spaces[i], ref);
+      if (!jp) return false;
+      const p = jp.transform.position; s.J[i].set(p.x, p.y, p.z); s.rad[i] = jp.radius || 0.008;
+    }
   }
   const J = s.J;
-  s.palm.copy(J[0]).lerp(J[11], 0.6);
-  const pd = J[4].distanceTo(J[9]);
-  s.pinch = s.pinch ? pd < 0.045 : pd < 0.022;
+  // per-joint velocity (so a fingertip flick hits like a fingertip, not like your wrist)
+  const jdt = now - s.lastT;
+  for (let i = 0; i < 25; i++) {
+    if (s.lastT && jdt > 0.002 && jdt < 0.1) s.JV[i].lerp(_t.subVectors(J[i], s.JP[i]).divideScalar(jdt), 0.5); else s.JV[i].set(0, 0, 0);
+    s.JP[i].copy(J[i]);
+  }
+  s.lastT = now;
+  s.palm.copy(J[0]).lerp(J[11], 0.6); s.palmV.copy(s.JV[0]).lerp(s.JV[11], 0.6);
+  // pinch: gap between fingertip SURFACES (uses real joint sizes, works for small and big hands)
+  const pd = J[4].distanceTo(J[9]) - s.rad[4] - s.rad[9];
+  s.pinch = s.pinch ? pd < 0.03 : pd < 0.01;
   const curl = (J[9].distanceTo(s.palm) + J[14].distanceTo(s.palm) + J[19].distanceTo(s.palm) + J[24].distanceTo(s.palm)) / 4;
   s.fist = s.fist ? curl < 0.075 : curl < 0.058;
   s.active = s.pinch || s.fist;
   if (s.fist) s.point.copy(s.palm); else s.point.copy(J[4]).add(J[9]).multiplyScalar(0.5);
-  // draw
-  for (let i = 0; i < 25; i++) { _m4.compose(J[i], _q, _s.setScalar(Math.max(0.005, s.rad[i]) * (TIPS.includes(i) ? 1.3 : 1))); s.hv.inst.setMatrixAt(i, _m4); }
+  // draw joints at their true size
+  for (let i = 0; i < 25; i++) { _m4.compose(J[i], _q, _s.setScalar(Math.max(0.004, s.rad[i]))); s.hv.inst.setMatrixAt(i, _m4); }
   s.hv.inst.instanceMatrix.needsUpdate = true;
   const lp = s.hv.lines.geometry.attributes.position;
   for (let k = 0; k < BONES.length; k++) lp.setXYZ(k, J[BONES[k]].x, J[BONES[k]].y, J[BONES[k]].z);
@@ -375,38 +380,63 @@ function readCtrl(s, src, frame, ref) {
 }
 
 // ---------- grabbing / throwing ----------
-let holder = null, bounces = 0, golden = 0, disco = 0, infinityT = 0, recallT = 0;
+let bounces = 0, golden = 0, disco = 0, infinityT = 0, recallT = 0;
 const clapTimes = []; let clapped = false;
-function release(s, now) {
-  holder = null;
+const holding = key => dots.some(d => d.holder === key);
+function release(d, s, now) {
+  d.holder = null;
   if (!s) return;
-  vel.copy(s.vel).multiplyScalar(1.2);
-  if (vel.length() > MAXV) vel.setLength(MAXV);
+  sel(d);
+  vel.copy(s.vel).multiplyScalar(0.85);
+  if (vel.length() > THROW_MAX) vel.setLength(THROW_MAX);
   s.cool = now + 0.3;
   const sp = vel.length();
-  if (sp > 7.5) { // 🤫
-    burst(pos, 90, 3.2, true); fanfare(); toast('⚡ WARP SPEED! ⚡');
-  } else if (sp > 0.6) burst(pos, 10, 0.8, false);
+  if (sp > 3.4) { // 🤫
+    burst(pos, 70, 2, true); fanfare(); toast('⚡ WARP SPEED! ⚡');
+  } else if (sp > 0.6) burst(pos, 6, 0.5, false);
 }
 function tryGrab(now) {
-  if (holder) return;
   for (const s of Object.values(states)) {
-    if (!s.present || !s.active || now < s.cool) continue;
-    const range = s.kind === 'ctrl' ? 0.14 : (s.fist ? 0.13 : 0.1);
-    if (s.point.distanceTo(pos) < range) {
-      holder = s.key; bounces = 0; burst(pos, 12, 0.6, false);
+    if (!s.present || !s.active || now < s.cool || s.kind === 'pc' || holding(s.key)) continue;
+    const range = s.kind === 'ctrl' ? 0.08 : (s.fist ? 0.08 : 0.055);
+    let best = null, bd = range;
+    for (const d of dots) { if (d.holder) continue; const dd = s.point.distanceTo(d.pos); if (dd < bd) { bd = dd; best = d; } }
+    if (best) {
+      best.holder = s.key; bounces = 0; sel(best); burst(pos, 8, 0.4, false);
       note(SCALE[Math.floor(hue * SCALE.length) % SCALE.length] + 12, 0.08, 0, 0.3);
-      return;
     }
   }
 }
 const _d = v3(), _n = v3(), _rel = v3();
+// a hand part touches the current dot: gentle push, never a rocket launch
 function swat(point, rad, hvel) {
   _d.subVectors(pos, point); const l = _d.length(), min = R + rad;
   if (l >= min || l < 1e-5) return;
   _d.divideScalar(l); pos.copy(point).addScaledVector(_d, min);
   _rel.subVectors(vel, hvel); const vn = _rel.dot(_d);
-  if (vn < 0) { vel.addScaledVector(_d, -1.6 * vn); if (-vn > 0.4) { chime(-vn); ripple(pos.clone().addScaledVector(_d, -R), _d, dotCol); } }
+  if (vn < 0) {
+    vel.addScaledVector(_d, -1.3 * vn);
+    if (vel.length() > HIT_MAX) vel.setLength(HIT_MAX);
+    if (-vn > 0.3) { chime(Math.min(-vn, 1.5)); ripple(_t.copy(pos).addScaledVector(_d, -R), _d, dotCol); }
+  }
+}
+// dots bump into each other
+function dotsCollide() {
+  for (let i = 0; i < DOTN; i++) for (let j = i + 1; j < DOTN; j++) {
+    const a = dots[i], b = dots[j];
+    _d.subVectors(b.pos, a.pos); const l = _d.length();
+    if (l >= 2 * R || l < 1e-6) continue;
+    _d.divideScalar(l); const push = (2 * R - l) / 2;
+    if (!a.holder) a.pos.addScaledVector(_d, -push);
+    if (!b.holder) b.pos.addScaledVector(_d, push);
+    const vn = _rel.subVectors(b.vel, a.vel).dot(_d);
+    if (vn < 0) {
+      const k = -(1 + REST) * vn / 2;
+      if (!a.holder) a.vel.addScaledVector(_d, -k);
+      if (!b.holder) b.vel.addScaledVector(_d, k);
+      if (-vn > 0.25) { sel(a); chime(-vn); }
+    }
+  }
 }
 
 // ---------- physics ----------
@@ -421,12 +451,12 @@ function inPoly(x, z, poly) {
 }
 function onHit(speed, point, normal, plane) {
   if (speed < 0.12) return;
-  ripple(point, normal, dotCol); chime(speed); burst(point, Math.min(14, 3 + speed * 4 | 0), 0.4 + speed * 0.25, disco > 0, golden > 0);
+  ripple(point, normal, dotCol); chime(speed); burst(point, Math.min(8, 2 + speed * 3 | 0), 0.3 + speed * 0.2, disco > 0, golden > 0);
   if (plane) plane.flash = 1;
-  if (!holder) {
+  if (!cur.holder) {
     bounces++;
-    if (bounces === 50 && golden <= 0) { // 🤫
-      golden = 20; fanfare(); burst(pos, 120, 2.2, false, true); toast('✨ 50 BOUNCES! The dot turned GOLDEN! ✨');
+    if (bounces === 30 && golden <= 0) { // 🤫
+      golden = 20; fanfare(); burst(pos, 120, 2.2, false, true); toast('✨ 30 BOUNCES! The dots turned GOLDEN! ✨');
     }
   }
 }
@@ -472,20 +502,20 @@ function step(dt) {
   const sp = vel.length();
   if (sp > MAXV) vel.setLength(MAXV);
   if (sp < 0.04) { // lazy floaty drift
-    const t = performance.now() / 1000;
-    vel.x += Math.sin(t * 0.7) * 0.004 * dt; vel.y += Math.sin(t * 0.53 + 1) * 0.004 * dt; vel.z += Math.cos(t * 0.61) * 0.004 * dt;
+    const t = performance.now() / 1000 + cur.i * 7;
+    vel.x += Math.sin(t * 0.7) * 0.025 * dt; vel.y += Math.sin(t * 0.53 + 1) * 0.025 * dt; vel.z += Math.cos(t * 0.61) * 0.025 * dt;
   }
-  const n = Math.min(24, Math.max(1, Math.ceil(vel.length() * dt / 0.02)));
+  const n = Math.min(24, Math.max(1, Math.ceil(vel.length() * dt / (R * 0.8))));
   for (let i = 0; i < n; i++) { _prev.copy(pos); pos.addScaledVector(vel, dt / n); collide(_prev, pos); }
 }
-window.INF = { pos, vel, step, collide, meshes, rebuildGrid, worldTris, get mode() { return mode; }, set mode(m) { mode = m; } };
+window.INF = { dots, sel, step, collide, meshes, rebuildGrid, worldTris, get mode() { return mode; }, set mode(m) { mode = m; } };
 
 // ---------- disco orbiters 🤫 ----------
 const orbiters = new THREE.Group(); scene.add(orbiters);
 for (let i = 0; i < 12; i++) {
-  const m = new THREE.Mesh(new THREE.SphereGeometry(0.014, 12, 8), new THREE.MeshBasicMaterial({ color: new THREE.Color().setHSL(i / 12, 1, 0.6) }));
+  const m = new THREE.Mesh(new THREE.SphereGeometry(0.006, 10, 6), new THREE.MeshBasicMaterial({ color: new THREE.Color().setHSL(i / 12, 1, 0.6) }));
   const h = new THREE.Sprite(new THREE.SpriteMaterial({ map: GLOW, color: new THREE.Color().setHSL(i / 12, 1, 0.5), ...ADD }));
-  h.scale.setScalar(0.08); m.add(h); orbiters.add(m);
+  h.scale.setScalar(0.04); m.add(h); orbiters.add(m);
 }
 orbiters.visible = false;
 
@@ -496,9 +526,11 @@ const pc = getState('pc'); pc.kind = 'pc';
 function setRay(e) { ndc.set(e.clientX / innerWidth * 2 - 1, -(e.clientY / innerHeight) * 2 + 1); ray.setFromCamera(ndc, camera); }
 renderer.domElement.addEventListener('pointerdown', e => {
   if (mode !== 'pc') return; audio(); setRay(e);
-  if (ray.ray.distanceSqToPoint(pos) < 0.13 * 0.13) {
-    pcDist = camera.position.distanceTo(pos); pc.present = pc.active = true; pc.point.copy(pos); pc.hist.length = 0;
-    holder = 'pc'; bounces = 0; burst(pos, 12, 0.6, false);
+  let best = null, bd = 0.1 * 0.1;
+  for (const d of dots) { const dd = ray.ray.distanceSqToPoint(d.pos); if (dd < bd) { bd = dd; best = d; } }
+  if (best) {
+    sel(best); pcDist = camera.position.distanceTo(pos); pc.present = pc.active = true; pc.point.copy(pos); pc.hist.length = 0;
+    best.holder = 'pc'; bounces = 0; burst(pos, 8, 0.4, false);
   } else look = { x: e.clientX, y: e.clientY };
   renderer.domElement.setPointerCapture(e.pointerId);
 });
@@ -523,10 +555,17 @@ addEventListener('keydown', e => {
 
 // ---------- helpers ----------
 const headPos = v3(0, 1.6, 0), headQuat = new THREE.Quaternion(), headFwd = v3(0, 0, -1), home = v3();
+const _rt = v3();
 function recall() {
-  burst(pos, 25, 1, true);
-  pos.copy(headPos).addScaledVector(headFwd, 0.5); pos.y = Math.max(R, pos.y - 0.15);
-  vel.set(0, 0, 0); holder = null; burst(pos, 30, 1, true); note(12, 0.1); note(19, 0.1, 0.08);
+  // all dots line up in a little arc in front of you
+  _rt.set(1, 0, 0).applyQuaternion(headQuat); _rt.y = 0; _rt.normalize();
+  for (const d of dots) {
+    sel(d); burst(pos, 6, 0.6, true);
+    pos.copy(headPos).addScaledVector(headFwd, 0.45).addScaledVector(_rt, (d.i - (DOTN - 1) / 2) * 0.07);
+    pos.y = Math.max(R, pos.y - 0.15 + (d.i % 2) * 0.04);
+    vel.set(0, 0, 0); d.holder = null; burst(pos, 6, 0.5, true);
+  }
+  note(12, 0.1); note(19, 0.1, 0.08);
 }
 
 // ---------- XR session ----------
@@ -556,12 +595,12 @@ btn.addEventListener('click', async () => {
     roomBox.visible = mode !== 'ar';
     planeGroup.visible = mode === 'ar';
     sessionStart = performance.now() / 1000; scanTold = false; placeDot = true;
-    holder = null;
-    setTimeout(() => toast('🤏 Pinch or ✊ fist the dot to grab it, let go while moving to THROW!'), 600);
+    dots.forEach(d => d.holder = null);
+    setTimeout(() => toast('🤏 Pinch or ✊ fist a dot to grab it, let go while moving to throw. Tap them gently!'), 600);
   } catch (e) { toast('😵 Could not start VR: ' + (e.message || e)); }
 });
 function onEnd() {
-  mode = 'pc'; scene.background = BG; roomBox.visible = true; panel.visible = false; holder = null;
+  mode = 'pc'; scene.background = BG; roomBox.visible = true; panel.visible = false; dots.forEach(d => d.holder = null);
   for (const s of Object.values(states)) { s.present = false; s.hv.g.visible = false; s.cv.visible = false; }
   planes.forEach(d => d.line && planeGroup.remove(d.line)); planes.clear(); meshes.clear(); grid.clear();
   camera.position.set(0, 1.6, 0.6);
@@ -571,8 +610,8 @@ function onEnd() {
 let last = performance.now() / 1000;
 function loop(time, frame) {
   const now = performance.now() / 1000, dt = Math.min(1 / 30, now - last); last = now;
-  hue = golden > 0 ? 0.13 : (now * 0.12) % 1;
-  dotCol.setHSL(hue, 1, golden > 0 ? 0.55 : 0.5);
+  for (const d of dots) { d.hue = golden > 0 ? 0.13 : (now * 0.12 + d.off) % 1; d.col.setHSL(d.hue, 1, golden > 0 ? 0.55 : 0.5); }
+  hue = dots[0].hue;
 
   if (frame) {
     const ref = renderer.xr.getReferenceSpace();
@@ -595,7 +634,7 @@ function loop(time, frame) {
     for (const src of frame.session.inputSources) {
       const key = src.handedness + (src.hand ? '-h' : '-c'); const s = getState(key);
       s.kind = src.hand ? 'hand' : 'ctrl';
-      s.present = src.hand ? readHand(s, src, frame, ref) : readCtrl(s, src, frame, ref);
+      s.present = src.hand ? readHand(s, src, frame, ref, now) : readCtrl(s, src, frame, ref);
       if (s.present) { seen.add(key); trackVel(s, now); }
     }
     for (const s of Object.values(states)) {
@@ -612,21 +651,30 @@ function loop(time, frame) {
 
   // grab / hold / release
   tryGrab(now);
-  if (holder) {
-    const s = states[holder];
-    if (!s || !s.present || !s.active) release(s, now);
-    else { pos.lerp(s.point, 1 - Math.exp(-30 * dt)); vel.copy(s.vel); }
+  for (const d of dots) {
+    if (!d.holder) continue;
+    const s = states[d.holder];
+    if (!s || !s.present || !s.active) release(d, s, now);
+    else { d.pos.copy(s.point); d.vel.copy(s.vel); } // held dot sits exactly in your fingers
   }
-  // hands swat the dot when not holding it
+  // hands gently bump the dots they aren't holding (every fingertip + palm, at real size)
   for (const s of Object.values(states)) {
-    if (!s.present || s.key === holder || s.kind === 'pc') continue;
-    if (s.kind === 'hand') { swat(s.palm, 0.04, s.vel); swat(s.J[9], 0.012, s.vel); swat(s.J[14], 0.012, s.vel); }
-    else swat(s.point, 0.035, s.vel);
+    if (!s.present || s.kind === 'pc') continue;
+    for (const d of dots) {
+      if (d.holder) continue;
+      if (s.kind === 'hand' && s.J[0].distanceTo(d.pos) > 0.25) continue;
+      sel(d);
+      if (s.kind === 'hand') {
+        swat(s.palm, 0.035, s.palmV);
+        for (const t of TIPS) swat(s.J[t], s.rad[t], s.JV[t]);
+        swat(s.J[8], s.rad[8], s.JV[8]); swat(s.J[13], s.rad[13], s.JV[13]);
+      } else swat(s.point, 0.03, s.vel);
+    }
   }
-  // both hands pinching far from the dot = call it back
+  // both hands pinching (not holding anything) = call the dots back
   const hands = Object.values(states).filter(s => s.present && s.kind !== 'pc');
   const left = hands.find(s => s.key.startsWith('left')), right = hands.find(s => s.key.startsWith('right'));
-  if (left && right && left.active && right.active && !holder && left.point.distanceTo(pos) > 0.3 && right.point.distanceTo(pos) > 0.3) {
+  if (left && right && left.active && right.active && !holding(left.key) && !holding(right.key)) {
     recallT += dt; if (recallT > 0.7) { recallT = -9; recall(); }
   } else if (!(left && right && left.active && right.active)) recallT = 0;
   // clap x3 🤫
@@ -635,41 +683,47 @@ function loop(time, frame) {
     if (!clapped && d < 0.075 && !left.fist && !right.fist) {
       clapped = true; clapTimes.push(now); while (clapTimes.length && now - clapTimes[0] > 2) clapTimes.shift();
       burst(_a.copy(left.palm).lerp(right.palm, 0.5), 8, 0.7, true);
-      if (clapTimes.length >= 3) { clapTimes.length = 0; disco = 15; fanfare(); toast('🪩 DISCO DOT! 🪩'); }
+      if (clapTimes.length >= 3) { clapTimes.length = 0; disco = 15; fanfare(); toast('🪩 DISCO DOTS! 🪩'); }
     } else if (clapped && d > 0.15) clapped = false;
   }
 
   // physics
   if (infinityT > 0) {
-    infinityT -= dt; const t = (7 - infinityT) * 1.6, s = 0.35;
+    infinityT -= dt; const sc = 0.35;
     const c = v3(headPos.x, headPos.y - 0.1, headPos.z).addScaledVector(headFwd, 0.9);
     const right3 = v3(1, 0, 0).applyQuaternion(headQuat);
-    const den = 1 + Math.sin(t) ** 2;
-    _a.copy(c).addScaledVector(right3, s * Math.cos(t) / den).add(_b.set(0, s * Math.sin(t) * Math.cos(t) / den, 0));
-    vel.subVectors(_a, pos).divideScalar(Math.max(dt, 1e-3)).clampLength(0, MAXV); pos.copy(_a);
-    if (infinityT <= 0) { vel.set(0, 0, 0); holder = null; }
-  } else if (!holder) step(dt);
+    for (const d of dots) {
+      const t = (7 - infinityT) * 1.6 + d.i * 0.35, den = 1 + Math.sin(t) ** 2;
+      _a.copy(c).addScaledVector(right3, sc * Math.cos(t) / den).add(_b.set(0, sc * Math.sin(t) * Math.cos(t) / den, 0));
+      d.vel.subVectors(_a, d.pos).divideScalar(Math.max(dt, 1e-3)).clampLength(0, MAXV); d.pos.copy(_a); d.holder = null;
+      if (infinityT <= 0) d.vel.set(0, 0, 0);
+    }
+  } else {
+    for (const d of dots) if (!d.holder) { sel(d); step(dt); }
+    dotsCollide();
+  }
 
   // golden & disco timers
   if (golden > 0) { golden -= dt; if (golden <= 0) toast('🌈 Back to rainbow!'); }
   if (disco > 0) {
-    disco -= dt; orbiters.visible = true; orbiters.position.copy(pos);
+    disco -= dt; orbiters.visible = true; orbiters.position.copy(dots[0].pos);
     orbiters.children.forEach((m, i) => {
       const a = now * 2.2 + i / 12 * Math.PI * 2, tilt = (i % 3) * 1.05;
-      m.position.set(Math.cos(a) * 0.14, Math.sin(a) * Math.sin(tilt) * 0.14, Math.sin(a) * Math.cos(tilt) * 0.14);
+      m.position.set(Math.cos(a) * 0.06, Math.sin(a) * Math.sin(tilt) * 0.06, Math.sin(a) * Math.cos(tilt) * 0.06);
     });
   } else orbiters.visible = false;
 
   // visuals
-  dot.position.copy(pos);
-  core.material.color.copy(dotCol).lerp(_c.set(0xffffff), 0.3);
-  halo.material.color.copy(dotCol);
-  const held = !!holder;
-  halo.scale.setScalar(R * (held ? 8.5 : 7) * (1 + Math.sin(now * 5) * 0.08));
-  trailUpdate(dt); burstUpdate(dt); rippleUpdate(dt);
+  for (const d of dots) {
+    d.g.position.copy(d.pos);
+    d.core.material.color.copy(d.col).lerp(_c.set(0xffffff), 0.3);
+    d.halo.material.color.copy(d.col);
+    d.halo.scale.setScalar(R * (d.holder ? 11 : 9) * (1 + Math.sin(now * 5 + d.i) * 0.08));
+  }
+  burstUpdate(dt); rippleUpdate(dt);
   for (const d of planes.values()) if (d.line) {
     d.flash = Math.max(0, d.flash - dt * 1.5);
-    d.line.material.opacity = 0.1 + d.flash * 0.8; d.line.material.color.copy(dotCol).lerp(_c.set(0xffffff), 0.5);
+    d.line.material.opacity = 0.1 + d.flash * 0.8; d.line.material.color.copy(dots[0].col).lerp(_c.set(0xffffff), 0.5);
   }
   if (toastT > 0) {
     toastT -= dt;
