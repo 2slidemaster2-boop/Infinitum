@@ -1,0 +1,689 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
+<title>Infinitum 🌈</title>
+<style>
+html,body{margin:0;height:100%;overflow:hidden;background:#05040f;font-family:system-ui,-apple-system,"Segoe UI",sans-serif;color:#fff}
+canvas{display:block;touch-action:none}
+#title{position:fixed;top:14px;left:0;right:0;text-align:center;font-size:36px;font-weight:900;letter-spacing:8px;pointer-events:none;
+  background:linear-gradient(90deg,#ff3b6b,#ff9f1c,#ffe14d,#3ce07a,#3bb4ff,#9b5cff);-webkit-background-clip:text;background-clip:text;color:transparent}
+#ui{position:fixed;left:0;right:0;bottom:22px;display:flex;flex-direction:column;align-items:center;gap:10px;pointer-events:none}
+#enter{pointer-events:auto;font-size:22px;font-weight:800;padding:16px 30px;border:none;border-radius:999px;color:#fff;cursor:pointer;text-shadow:0 1px 3px #0008;
+  background:linear-gradient(90deg,#ff3b6b,#ff9f1c,#ffe14d,#3ce07a,#3bb4ff,#9b5cff,#ff3b6b);background-size:300% 100%;animation:rb 4s linear infinite;box-shadow:0 6px 30px #9b5cff80}
+#enter:disabled{animation:none;background:#2a2340;font-size:15px;cursor:default}
+@keyframes rb{to{background-position:300% 0}}
+#hint{font-size:14px;opacity:.85;text-align:center;max-width:92vw;text-shadow:0 1px 4px #000;line-height:1.5}
+#toast{position:fixed;top:68px;left:50%;transform:translateX(-50%);background:#140a28dd;padding:10px 18px;border-radius:14px;font-size:16px;opacity:0;transition:opacity .3s;pointer-events:none;text-align:center;max-width:90vw}
+</style>
+</head>
+<body>
+<div id="title">INFINITUM</div>
+<div id="toast"></div>
+<div id="ui">
+  <button id="enter" disabled>Checking for VR…</button>
+  <div id="hint">🖱️ Drag the dot to throw it · drag empty space to look around · scroll = push/pull · R = call it back<br>
+  🥽 In VR: 🤏 pinch or ✊ fist to grab · let go while moving to throw · 🤏🤏 pinch both hands to call it back</div>
+</div>
+<script type="importmap">{"imports":{"three":"https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js"}}</script>
+<script type="module">
+import * as THREE from 'three';
+
+// ---------- tuning ----------
+const R = 0.05;          // dot radius (m)
+const REST = 0.86;       // bounciness
+const DRAG = 0.12;       // tiny air drag (no gravity!)
+const MAXV = 12;         // speed cap (m/s)
+
+// ---------- renderer / scene ----------
+const renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true });
+renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+renderer.setSize(innerWidth, innerHeight);
+renderer.xr.enabled = true;
+renderer.xr.setReferenceSpaceType('local-floor');
+document.body.appendChild(renderer.domElement);
+
+const scene = new THREE.Scene();
+const BG = new THREE.Color(0x05040f);
+scene.background = BG;
+const camera = new THREE.PerspectiveCamera(70, innerWidth / innerHeight, 0.01, 100);
+camera.rotation.order = 'YXZ';
+camera.position.set(0, 1.6, 0.6);
+addEventListener('resize', () => {
+  camera.aspect = innerWidth / innerHeight; camera.updateProjectionMatrix();
+  renderer.setSize(innerWidth, innerHeight);
+});
+
+const v3 = (x, y, z) => new THREE.Vector3(x, y, z);
+let mode = 'pc'; // 'pc' | 'ar' | 'vr'
+
+function glowTex() {
+  const c = document.createElement('canvas'); c.width = c.height = 128;
+  const g = c.getContext('2d'), gr = g.createRadialGradient(64, 64, 0, 64, 64, 64);
+  gr.addColorStop(0, '#fff'); gr.addColorStop(.22, 'rgba(255,255,255,.65)'); gr.addColorStop(1, 'rgba(255,255,255,0)');
+  g.fillStyle = gr; g.fillRect(0, 0, 128, 128);
+  return new THREE.CanvasTexture(c);
+}
+const GLOW = glowTex();
+const ADD = { transparent: true, blending: THREE.AdditiveBlending, depthWrite: false };
+
+// ---------- preview room (PC + non-passthrough VR) ----------
+const ROOM = { x0: -2, x1: 2, y1: 2.7, z0: -4, z1: 1.2 };
+function gridTex() {
+  const c = document.createElement('canvas'); c.width = c.height = 256;
+  const g = c.getContext('2d'); g.fillStyle = '#0b0822'; g.fillRect(0, 0, 256, 256);
+  g.strokeStyle = 'rgba(150,120,255,.35)'; g.lineWidth = 2;
+  for (let i = 0; i <= 256; i += 64) { g.beginPath(); g.moveTo(i, 0); g.lineTo(i, 256); g.stroke(); g.beginPath(); g.moveTo(0, i); g.lineTo(256, i); g.stroke(); }
+  const t = new THREE.CanvasTexture(c); t.wrapS = t.wrapT = THREE.RepeatWrapping; t.repeat.set(5, 5);
+  t.colorSpace = THREE.SRGBColorSpace; return t;
+}
+const roomBox = new THREE.Mesh(
+  new THREE.BoxGeometry(ROOM.x1 - ROOM.x0, ROOM.y1, ROOM.z1 - ROOM.z0),
+  new THREE.MeshBasicMaterial({ map: gridTex(), side: THREE.BackSide }));
+roomBox.position.set((ROOM.x0 + ROOM.x1) / 2, ROOM.y1 / 2, (ROOM.z0 + ROOM.z1) / 2);
+scene.add(roomBox);
+
+// ---------- collision planes ----------
+// each plane: matrix (plane space -> world), inverse, world normal (+y of plane space), polygon in plane x/z
+function makeFakePlane(origin, normal) {
+  const o = new THREE.Object3D(); o.position.copy(origin);
+  o.quaternion.setFromUnitVectors(v3(0, 1, 0), normal); o.updateMatrix();
+  return { m: o.matrix.clone(), inv: o.matrix.clone().invert(), n: normal.clone(), poly: [[-9, -9], [9, -9], [9, 9], [-9, 9]], flash: 0, line: null };
+}
+const fakePlanes = [
+  makeFakePlane(v3(0, ROOM.y1, 0), v3(0, -1, 0)),
+  makeFakePlane(v3(ROOM.x0, 0, 0), v3(1, 0, 0)),
+  makeFakePlane(v3(ROOM.x1, 0, 0), v3(-1, 0, 0)),
+  makeFakePlane(v3(0, 0, ROOM.z0), v3(0, 0, 1)),
+  makeFakePlane(v3(0, 0, ROOM.z1), v3(0, 0, -1)),
+];
+
+const planeGroup = new THREE.Group(); scene.add(planeGroup);
+const planes = new Map(); // XRPlane -> data
+function updatePlanes(frame, ref) {
+  const det = frame.detectedPlanes; if (!det) return;
+  det.forEach(p => {
+    let d = planes.get(p);
+    if (!d) {
+      d = { m: new THREE.Matrix4(), inv: new THREE.Matrix4(), n: new THREE.Vector3(), poly: [], lc: -1, flash: 0.6, line: null };
+      planes.set(p, d);
+    }
+    const pose = frame.getPose(p.planeSpace, ref); if (!pose) return;
+    d.m.fromArray(pose.transform.matrix); d.inv.copy(d.m).invert();
+    d.n.setFromMatrixColumn(d.m, 1).normalize();
+    if (d.lc !== p.lastChangedTime) {
+      d.lc = p.lastChangedTime;
+      d.poly = Array.from(p.polygon, q => [q.x, q.z]);
+      if (d.line) { planeGroup.remove(d.line); d.line.geometry.dispose(); }
+      const g = new THREE.BufferGeometry().setFromPoints(d.poly.map(q => v3(q[0], 0.002, q[1])));
+      d.line = new THREE.LineLoop(g, new THREE.LineBasicMaterial({ color: 0xffffff, ...ADD, opacity: 0 }));
+      d.line.matrixAutoUpdate = false; planeGroup.add(d.line);
+    }
+    d.line.matrix.copy(d.m);
+  });
+  for (const [p, d] of planes) if (!det.has(p)) { if (d.line) planeGroup.remove(d.line); planes.delete(p); }
+}
+
+// ---------- room mesh (mesh-detection), spatial hash ----------
+const meshes = new Map(); const grid = new Map(); const CELL = 0.3;
+const ck = (x, y, z) => x + ',' + y + ',' + z;
+function worldTris(vertices, indices, m) {
+  const out = new Float32Array(indices.length * 3), t = new THREE.Vector3();
+  for (let i = 0; i < indices.length; i++) {
+    const k = indices[i] * 3; t.set(vertices[k], vertices[k + 1], vertices[k + 2]).applyMatrix4(m);
+    out[i * 3] = t.x; out[i * 3 + 1] = t.y; out[i * 3 + 2] = t.z;
+  }
+  return out;
+}
+function rebuildGrid() {
+  grid.clear();
+  for (const d of meshes.values()) {
+    const a = d.tris; if (!a) continue;
+    for (let o = 0; o < a.length; o += 9) {
+      const mn = [0, 1, 2].map(i => Math.floor((Math.min(a[o + i], a[o + 3 + i], a[o + 6 + i]) - R) / CELL));
+      const mx = [0, 1, 2].map(i => Math.floor((Math.max(a[o + i], a[o + 3 + i], a[o + 6 + i]) + R) / CELL));
+      if ((mx[0] - mn[0] + 1) * (mx[1] - mn[1] + 1) * (mx[2] - mn[2] + 1) > 4000) continue; // absurd triangle
+      for (let x = mn[0]; x <= mx[0]; x++) for (let y = mn[1]; y <= mx[1]; y++) for (let z = mn[2]; z <= mx[2]; z++) {
+        const k = ck(x, y, z); let l = grid.get(k); if (!l) grid.set(k, l = []); l.push(a, o);
+      }
+    }
+  }
+}
+function updateMeshes(frame, ref) {
+  const det = frame.detectedMeshes; if (!det) return;
+  let dirty = false;
+  det.forEach(mesh => {
+    let d = meshes.get(mesh); if (!d) meshes.set(mesh, d = { lc: -1, tris: null });
+    if (d.lc === mesh.lastChangedTime) return;
+    const pose = frame.getPose(mesh.meshSpace, ref); if (!pose) return;
+    d.lc = mesh.lastChangedTime;
+    d.tris = worldTris(mesh.vertices, mesh.indices, new THREE.Matrix4().fromArray(pose.transform.matrix));
+    dirty = true;
+  });
+  for (const k of meshes.keys()) if (!det.has(k)) { meshes.delete(k); dirty = true; }
+  if (dirty) rebuildGrid();
+}
+const hasRoom = () => planes.size > 0 || grid.size > 0;
+
+// ---------- the rainbow dot ----------
+const dot = new THREE.Group(); scene.add(dot);
+const core = new THREE.Mesh(new THREE.SphereGeometry(R, 32, 16), new THREE.MeshBasicMaterial({ color: 0xffffff }));
+dot.add(core);
+const halo = new THREE.Sprite(new THREE.SpriteMaterial({ map: GLOW, color: 0xff0000, ...ADD }));
+halo.scale.setScalar(R * 7); dot.add(halo);
+const pos = v3(0, 1.4, -0.7), vel = v3(0.06, 0.03, 0);
+const dotCol = new THREE.Color();
+let hue = 0;
+
+// trail
+const TN = 110, tPos = new Float32Array(TN * 3), tCol = new Float32Array(TN * 3), tBase = new Float32Array(TN * 3), tAge = new Float32Array(TN).fill(9);
+let tI = 0; const lastTrail = v3(0, -9, 0);
+const tGeo = new THREE.BufferGeometry();
+tGeo.setAttribute('position', new THREE.BufferAttribute(tPos, 3));
+tGeo.setAttribute('color', new THREE.BufferAttribute(tCol, 3));
+const trail = new THREE.Points(tGeo, new THREE.PointsMaterial({ size: 0.05, map: GLOW, vertexColors: true, ...ADD }));
+trail.frustumCulled = false; scene.add(trail);
+function trailUpdate(dt) {
+  if (pos.distanceTo(lastTrail) > 0.012) {
+    lastTrail.copy(pos); tPos.set([pos.x, pos.y, pos.z], tI * 3);
+    tBase.set([dotCol.r, dotCol.g, dotCol.b], tI * 3); tAge[tI] = 0; tI = (tI + 1) % TN;
+  }
+  for (let i = 0; i < TN; i++) {
+    tAge[i] += dt; const f = Math.max(0, 1 - tAge[i] / 1.3);
+    tCol[i * 3] = tBase[i * 3] * f; tCol[i * 3 + 1] = tBase[i * 3 + 1] * f; tCol[i * 3 + 2] = tBase[i * 3 + 2] * f;
+  }
+  tGeo.attributes.position.needsUpdate = tGeo.attributes.color.needsUpdate = true;
+}
+
+// sparkle bursts
+const BN = 400, bPos = new Float32Array(BN * 3), bCol = new Float32Array(BN * 3), bBase = new Float32Array(BN * 3),
+  bVel = new Float32Array(BN * 3), bLife = new Float32Array(BN), bMax = new Float32Array(BN).fill(1);
+let bI = 0;
+const bGeo = new THREE.BufferGeometry();
+bGeo.setAttribute('position', new THREE.BufferAttribute(bPos, 3));
+bGeo.setAttribute('color', new THREE.BufferAttribute(bCol, 3));
+const bursts = new THREE.Points(bGeo, new THREE.PointsMaterial({ size: 0.035, map: GLOW, vertexColors: true, ...ADD }));
+bursts.frustumCulled = false; scene.add(bursts);
+const _c = new THREE.Color();
+function burst(p, n, speed, rainbow = true, gold = false) {
+  for (let k = 0; k < n; k++) {
+    const i = bI; bI = (bI + 1) % BN;
+    const u = Math.random() * 2 - 1, a = Math.random() * 6.283, s = Math.sqrt(1 - u * u), sp = speed * (0.35 + Math.random() * 0.8);
+    bPos.set([p.x, p.y, p.z], i * 3);
+    bVel.set([s * Math.cos(a) * sp, u * sp, s * Math.sin(a) * sp], i * 3);
+    bLife[i] = bMax[i] = 0.5 + Math.random() * 0.9;
+    if (gold) _c.setHSL(0.12 + Math.random() * 0.04, 1, 0.6); else if (rainbow) _c.setHSL(Math.random(), 1, 0.6); else _c.copy(dotCol);
+    bBase.set([_c.r, _c.g, _c.b], i * 3);
+  }
+}
+function burstUpdate(dt) {
+  const damp = Math.exp(-2.2 * dt);
+  for (let i = 0; i < BN; i++) {
+    if (bLife[i] <= 0) { bCol[i * 3] = bCol[i * 3 + 1] = bCol[i * 3 + 2] = 0; continue; }
+    bLife[i] -= dt; const f = Math.max(0, bLife[i] / bMax[i]);
+    for (let j = 0; j < 3; j++) { bPos[i * 3 + j] += bVel[i * 3 + j] * dt; bVel[i * 3 + j] *= damp; bCol[i * 3 + j] = bBase[i * 3 + j] * f; }
+  }
+  bGeo.attributes.position.needsUpdate = bGeo.attributes.color.needsUpdate = true;
+}
+
+// bounce ripples
+const ripples = [];
+for (let i = 0; i < 10; i++) {
+  const r = new THREE.Mesh(new THREE.RingGeometry(0.82, 1, 40), new THREE.MeshBasicMaterial({ color: 0xffffff, side: THREE.DoubleSide, ...ADD, opacity: 0 }));
+  r.visible = false; r.userData.t = 9; scene.add(r); ripples.push(r);
+}
+let rI = 0;
+function ripple(p, n, col) {
+  const r = ripples[rI]; rI = (rI + 1) % ripples.length;
+  r.position.copy(p).addScaledVector(n, 0.004);
+  r.quaternion.setFromUnitVectors(v3(0, 0, 1), n);
+  r.material.color.copy(col); r.userData.t = 0; r.visible = true;
+}
+function rippleUpdate(dt) {
+  for (const r of ripples) {
+    if (!r.visible) continue; r.userData.t += dt; const k = r.userData.t / 0.7;
+    if (k >= 1) { r.visible = false; continue; }
+    r.scale.setScalar(0.03 + k * 0.32); r.material.opacity = (1 - k) * 0.9;
+  }
+}
+
+// ---------- sound (bounce music 🎵) ----------
+let ac = null;
+function audio() {
+  if (!ac) { try { ac = new (window.AudioContext || window.webkitAudioContext)(); } catch (e) { } }
+  if (ac && ac.state === 'suspended') ac.resume();
+}
+const SCALE = [0, 2, 4, 7, 9, 12, 14, 16, 19, 21];
+function note(semi, vol, when = 0, len = 0.9) {
+  if (!ac) return;
+  const t = ac.currentTime + when, f = 523.25 * Math.pow(2, semi / 12);
+  const g = ac.createGain(); g.connect(ac.destination);
+  g.gain.setValueAtTime(0.0001, t); g.gain.linearRampToValueAtTime(vol, t + 0.01); g.gain.exponentialRampToValueAtTime(0.0001, t + len);
+  [[1, 'triangle', 1], [2.01, 'sine', .3], [3.98, 'sine', .08]].forEach(([m, type, gv]) => {
+    const o = ac.createOscillator(), og = ac.createGain(); o.type = type; o.frequency.value = f * m; og.gain.value = gv;
+    o.connect(og); og.connect(g); o.start(t); o.stop(t + len + 0.05);
+  });
+}
+const chime = (strength) => note(SCALE[Math.floor(hue * SCALE.length) % SCALE.length] + (golden > 0 ? 12 : 0), Math.min(0.22, 0.04 + strength * 0.06));
+const fanfare = () => [0, 4, 7, 12, 16, 19, 24].forEach((s, i) => note(s, 0.13, i * 0.07, 0.7));
+
+// ---------- toasts (screen + in-headset panel) ----------
+const toastEl = document.getElementById('toast');
+const tc = document.createElement('canvas'); tc.width = 1024; tc.height = 200;
+const tctx = tc.getContext('2d'); const ttex = new THREE.CanvasTexture(tc); ttex.colorSpace = THREE.SRGBColorSpace;
+const panel = new THREE.Mesh(new THREE.PlaneGeometry(0.62, 0.121),
+  new THREE.MeshBasicMaterial({ map: ttex, transparent: true, depthTest: false, depthWrite: false }));
+panel.renderOrder = 999; panel.visible = false; scene.add(panel);
+let toastT = 0, toastTimer = 0;
+function wrap(ctx, text, maxW) {
+  const words = text.split(' '), lines = []; let line = '';
+  for (const w of words) { const t = line ? line + ' ' + w : w; if (ctx.measureText(t).width > maxW && line) { lines.push(line); line = w; } else line = t; }
+  lines.push(line); return lines;
+}
+function toast(msg) {
+  // readable at 138 words per minute (+1s to notice it)
+  const secs = Math.max(2.5, msg.split(/\s+/).length / 2.3 + 1);
+  toastEl.textContent = msg; toastEl.style.opacity = 1;
+  clearTimeout(toastTimer); toastTimer = setTimeout(() => toastEl.style.opacity = 0, secs * 1000);
+  const g = tctx; g.clearRect(0, 0, 1024, 200);
+  g.fillStyle = 'rgba(20,10,40,.88)'; g.beginPath();
+  const rr = 40; g.moveTo(rr, 4); g.arcTo(1020, 4, 1020, 196, rr); g.arcTo(1020, 196, 4, 196, rr); g.arcTo(4, 196, 4, 4, rr); g.arcTo(4, 4, 1020, 4, rr); g.fill();
+  const gr = g.createLinearGradient(0, 0, 1024, 0);
+  ['#ff3b6b', '#ffe14d', '#3ce07a', '#3bb4ff', '#9b5cff'].forEach((c, i) => gr.addColorStop(i / 4, c));
+  g.strokeStyle = gr; g.lineWidth = 6; g.stroke();
+  g.fillStyle = '#fff'; g.font = 'bold 44px system-ui,sans-serif'; g.textAlign = 'center'; g.textBaseline = 'middle';
+  const lines = wrap(g, msg, 940).slice(0, 3);
+  lines.forEach((l, i) => g.fillText(l, 512, 100 + (i - (lines.length - 1) / 2) * 52));
+  ttex.needsUpdate = true; toastT = secs; panel.visible = renderer.xr.isPresenting;
+}
+
+// ---------- hands & controllers ----------
+const FINGERS = ['thumb', 'index-finger', 'middle-finger', 'ring-finger', 'pinky-finger'];
+const JOINTS = ['wrist'];
+FINGERS.forEach(f => (f === 'thumb' ? ['metacarpal', 'phalanx-proximal', 'phalanx-distal', 'tip']
+  : ['metacarpal', 'phalanx-proximal', 'phalanx-intermediate', 'phalanx-distal', 'tip']).forEach(s => JOINTS.push(f + '-' + s)));
+const TIPS = [4, 9, 14, 19, 24];
+const BONES = []; { let i = 1; for (const f of FINGERS) { const n = f === 'thumb' ? 4 : 5; BONES.push(0, i); for (let k = 0; k < n - 1; k++) BONES.push(i + k, i + k + 1); i += n; } }
+
+const sphereGeo = new THREE.SphereGeometry(1, 10, 8);
+function makeHandVis() {
+  const inst = new THREE.InstancedMesh(sphereGeo, new THREE.MeshBasicMaterial({ color: 0xffffff, transparent: true, opacity: 0.8 }), 25);
+  for (let i = 0; i < 25; i++) inst.setColorAt(i, new THREE.Color().setHSL(0.75, 0.3, 0.92));
+  TIPS.forEach((t, k) => inst.setColorAt(t, new THREE.Color().setHSL(k / 5, 1, 0.65)));
+  inst.frustumCulled = false;
+  const lg = new THREE.BufferGeometry(); lg.setAttribute('position', new THREE.BufferAttribute(new Float32Array(BONES.length * 3), 3));
+  const lines = new THREE.LineSegments(lg, new THREE.LineBasicMaterial({ color: 0xc8b8ff, transparent: true, opacity: 0.6 }));
+  lines.frustumCulled = false;
+  const g = new THREE.Group(); g.add(inst, lines); g.visible = false; scene.add(g);
+  return { g, inst, lines };
+}
+function makeCtrlVis() {
+  const g = new THREE.Group();
+  g.add(new THREE.Mesh(new THREE.SphereGeometry(0.025, 16, 12), new THREE.MeshBasicMaterial({ color: 0xd8ccff })));
+  const ring = new THREE.Mesh(new THREE.TorusGeometry(0.045, 0.006, 8, 32), new THREE.MeshBasicMaterial({ color: 0xffffff, ...ADD }));
+  g.add(ring); g.userData.ring = ring; g.visible = false; scene.add(g); return g;
+}
+
+const states = {}; // key -> grabber state
+function getState(key) {
+  return states[key] || (states[key] = {
+    key, present: false, kind: 'hand', J: Array.from({ length: 25 }, () => v3()), rad: new Float32Array(25),
+    pinch: false, fist: false, active: false, wasActive: false, point: v3(), palm: v3(), vel: v3(), hist: [], cool: 0,
+    hv: makeHandVis(), cv: makeCtrlVis(),
+  });
+}
+const _m4 = new THREE.Matrix4(), _q = new THREE.Quaternion(), _s = v3();
+function trackVel(s, now) {
+  s.hist.push({ p: s.point.clone(), t: now });
+  while (s.hist.length > 2 && now - s.hist[0].t > 0.09) s.hist.shift();
+  const a = s.hist[0], b = s.hist[s.hist.length - 1];
+  if (b.t - a.t > 0.005) s.vel.subVectors(b.p, a.p).divideScalar(b.t - a.t); else s.vel.set(0, 0, 0);
+}
+function readHand(s, src, frame, ref) {
+  for (let i = 0; i < 25; i++) {
+    const js = src.hand.get(JOINTS[i]); const jp = js && frame.getJointPose(js, ref);
+    if (!jp) return false;
+    const p = jp.transform.position; s.J[i].set(p.x, p.y, p.z); s.rad[i] = jp.radius || 0.008;
+  }
+  const J = s.J;
+  s.palm.copy(J[0]).lerp(J[11], 0.6);
+  const pd = J[4].distanceTo(J[9]);
+  s.pinch = s.pinch ? pd < 0.045 : pd < 0.022;
+  const curl = (J[9].distanceTo(s.palm) + J[14].distanceTo(s.palm) + J[19].distanceTo(s.palm) + J[24].distanceTo(s.palm)) / 4;
+  s.fist = s.fist ? curl < 0.075 : curl < 0.058;
+  s.active = s.pinch || s.fist;
+  if (s.fist) s.point.copy(s.palm); else s.point.copy(J[4]).add(J[9]).multiplyScalar(0.5);
+  // draw
+  for (let i = 0; i < 25; i++) { _m4.compose(J[i], _q, _s.setScalar(Math.max(0.005, s.rad[i]) * (TIPS.includes(i) ? 1.3 : 1))); s.hv.inst.setMatrixAt(i, _m4); }
+  s.hv.inst.instanceMatrix.needsUpdate = true;
+  const lp = s.hv.lines.geometry.attributes.position;
+  for (let k = 0; k < BONES.length; k++) lp.setXYZ(k, J[BONES[k]].x, J[BONES[k]].y, J[BONES[k]].z);
+  lp.needsUpdate = true;
+  s.hv.inst.material.opacity = s.active ? 1 : 0.8;
+  return true;
+}
+function readCtrl(s, src, frame, ref) {
+  const pose = src.gripSpace && frame.getPose(src.gripSpace, ref); if (!pose) return false;
+  const p = pose.transform.position; s.point.set(p.x, p.y, p.z); s.palm.copy(s.point);
+  const b = src.gamepad ? src.gamepad.buttons : [];
+  s.active = !!((b[0] && b[0].pressed) || (b[1] && b[1].pressed));
+  s.pinch = s.active; s.fist = false;
+  s.cv.position.copy(s.point); const o = pose.transform.orientation; s.cv.quaternion.set(o.x, o.y, o.z, o.w);
+  s.cv.userData.ring.material.color.setHSL(hue, 1, s.active ? 0.7 : 0.4);
+  return true;
+}
+
+// ---------- grabbing / throwing ----------
+let holder = null, bounces = 0, golden = 0, disco = 0, infinityT = 0, recallT = 0;
+const clapTimes = []; let clapped = false;
+function release(s, now) {
+  holder = null;
+  if (!s) return;
+  vel.copy(s.vel).multiplyScalar(1.2);
+  if (vel.length() > MAXV) vel.setLength(MAXV);
+  s.cool = now + 0.3;
+  const sp = vel.length();
+  if (sp > 7.5) { // 🤫
+    burst(pos, 90, 3.2, true); fanfare(); toast('⚡ WARP SPEED! ⚡');
+  } else if (sp > 0.6) burst(pos, 10, 0.8, false);
+}
+function tryGrab(now) {
+  if (holder) return;
+  for (const s of Object.values(states)) {
+    if (!s.present || !s.active || now < s.cool) continue;
+    const range = s.kind === 'ctrl' ? 0.14 : (s.fist ? 0.13 : 0.1);
+    if (s.point.distanceTo(pos) < range) {
+      holder = s.key; bounces = 0; burst(pos, 12, 0.6, false);
+      note(SCALE[Math.floor(hue * SCALE.length) % SCALE.length] + 12, 0.08, 0, 0.3);
+      return;
+    }
+  }
+}
+const _d = v3(), _n = v3(), _rel = v3();
+function swat(point, rad, hvel) {
+  _d.subVectors(pos, point); const l = _d.length(), min = R + rad;
+  if (l >= min || l < 1e-5) return;
+  _d.divideScalar(l); pos.copy(point).addScaledVector(_d, min);
+  _rel.subVectors(vel, hvel); const vn = _rel.dot(_d);
+  if (vn < 0) { vel.addScaledVector(_d, -1.6 * vn); if (-vn > 0.4) { chime(-vn); ripple(pos.clone().addScaledVector(_d, -R), _d, dotCol); } }
+}
+
+// ---------- physics ----------
+const _a = v3(), _b = v3(), tri = new THREE.Triangle(), _cp = v3(), _prev = v3();
+function inPoly(x, z, poly) {
+  let c = false;
+  for (let i = 0, j = poly.length - 1; i < poly.length; j = i++) {
+    const [xi, zi] = poly[i], [xj, zj] = poly[j];
+    if ((zi > z) !== (zj > z) && x < (xj - xi) * (z - zi) / (zj - zi) + xi) c = !c;
+  }
+  return c;
+}
+function onHit(speed, point, normal, plane) {
+  if (speed < 0.12) return;
+  ripple(point, normal, dotCol); chime(speed); burst(point, Math.min(14, 3 + speed * 4 | 0), 0.4 + speed * 0.25, disco > 0, golden > 0);
+  if (plane) plane.flash = 1;
+  if (!holder) {
+    bounces++;
+    if (bounces === 50 && golden <= 0) { // 🤫
+      golden = 20; fanfare(); burst(pos, 120, 2.2, false, true); toast('✨ 50 BOUNCES! The dot turned GOLDEN! ✨');
+    }
+  }
+}
+function bounce(n, point, plane) {
+  const vn = vel.dot(n);
+  if (vn < 0) { onHit(-vn, point, n, plane); vel.addScaledVector(n, -(1 + REST) * vn); }
+}
+function collide(prev, p) {
+  // the floor is ALWAYS solid
+  if (p.y < R) { p.y = R; bounce(_n.set(0, 1, 0), _cp.set(p.x, 0, p.z), null); }
+  // flat surfaces (real room planes, or the preview room)
+  const list = mode === 'ar' ? planes.values() : fakePlanes;
+  for (const d of list) {
+    if (!d.poly.length) continue;
+    _a.copy(prev).applyMatrix4(d.inv); _b.copy(p).applyMatrix4(d.inv);
+    if (!inPoly(_b.x, _b.z, d.poly)) continue;
+    const side = _a.y >= 0 ? 1 : -1;
+    if (_b.y * side >= R) continue;
+    _b.y = side * R; p.copy(_b.applyMatrix4(d.m));
+    _n.copy(d.n).multiplyScalar(side);
+    bounce(_n, _cp.copy(p).addScaledVector(_n, -R), d);
+  }
+  // room mesh (couches, lamps, lumpy stuff)
+  if (mode === 'ar' && grid.size) {
+    const l = grid.get(ck(Math.floor(p.x / CELL), Math.floor(p.y / CELL), Math.floor(p.z / CELL)));
+    if (l) for (let i = 0; i < l.length; i += 2) {
+      const a = l[i], o = l[i + 1];
+      tri.a.set(a[o], a[o + 1], a[o + 2]); tri.b.set(a[o + 3], a[o + 4], a[o + 5]); tri.c.set(a[o + 6], a[o + 7], a[o + 8]);
+      tri.closestPointToPoint(p, _cp); _d.subVectors(p, _cp); const len = _d.length();
+      if (len >= R || len < 1e-6) continue;
+      _d.divideScalar(len); p.copy(_cp).addScaledVector(_d, R); bounce(_n.copy(_d), _cp, null);
+    }
+  }
+  // no room scan: keep it in a comfy invisible bubble so it never floats away forever
+  if (mode === 'ar' && !hasRoom()) {
+    if (p.y > 3 - R) { p.y = 3 - R; bounce(_n.set(0, -1, 0), _cp.set(p.x, 3, p.z), null); }
+    const rx = p.x - home.x, rz = p.z - home.z, rl = Math.hypot(rx, rz);
+    if (rl > 3.5) { _n.set(-rx / rl, 0, -rz / rl); p.x = home.x + rx / rl * 3.5; p.z = home.z + rz / rl * 3.5; bounce(_n, p, null); }
+  }
+}
+function step(dt) {
+  vel.multiplyScalar(Math.exp(-DRAG * dt));
+  const sp = vel.length();
+  if (sp > MAXV) vel.setLength(MAXV);
+  if (sp < 0.04) { // lazy floaty drift
+    const t = performance.now() / 1000;
+    vel.x += Math.sin(t * 0.7) * 0.004 * dt; vel.y += Math.sin(t * 0.53 + 1) * 0.004 * dt; vel.z += Math.cos(t * 0.61) * 0.004 * dt;
+  }
+  const n = Math.min(24, Math.max(1, Math.ceil(vel.length() * dt / 0.02)));
+  for (let i = 0; i < n; i++) { _prev.copy(pos); pos.addScaledVector(vel, dt / n); collide(_prev, pos); }
+}
+window.INF = { pos, vel, step, collide, meshes, rebuildGrid, worldTris, get mode() { return mode; }, set mode(m) { mode = m; } };
+
+// ---------- disco orbiters 🤫 ----------
+const orbiters = new THREE.Group(); scene.add(orbiters);
+for (let i = 0; i < 12; i++) {
+  const m = new THREE.Mesh(new THREE.SphereGeometry(0.014, 12, 8), new THREE.MeshBasicMaterial({ color: new THREE.Color().setHSL(i / 12, 1, 0.6) }));
+  const h = new THREE.Sprite(new THREE.SpriteMaterial({ map: GLOW, color: new THREE.Color().setHSL(i / 12, 1, 0.5), ...ADD }));
+  h.scale.setScalar(0.08); m.add(h); orbiters.add(m);
+}
+orbiters.visible = false;
+
+// ---------- PC / phone preview controls ----------
+const ray = new THREE.Raycaster(), ndc = new THREE.Vector2();
+let look = null, yaw = 0, pitch = -0.1, pcDist = 1;
+const pc = getState('pc'); pc.kind = 'pc';
+function setRay(e) { ndc.set(e.clientX / innerWidth * 2 - 1, -(e.clientY / innerHeight) * 2 + 1); ray.setFromCamera(ndc, camera); }
+renderer.domElement.addEventListener('pointerdown', e => {
+  if (mode !== 'pc') return; audio(); setRay(e);
+  if (ray.ray.distanceSqToPoint(pos) < 0.13 * 0.13) {
+    pcDist = camera.position.distanceTo(pos); pc.present = pc.active = true; pc.point.copy(pos); pc.hist.length = 0;
+    holder = 'pc'; bounces = 0; burst(pos, 12, 0.6, false);
+  } else look = { x: e.clientX, y: e.clientY };
+  renderer.domElement.setPointerCapture(e.pointerId);
+});
+renderer.domElement.addEventListener('pointermove', e => {
+  if (mode !== 'pc') return;
+  if (pc.active) { setRay(e); pc.point.copy(ray.ray.origin).addScaledVector(ray.ray.direction, pcDist); }
+  else if (look) {
+    yaw -= (e.clientX - look.x) * 0.005; pitch = Math.max(-1.4, Math.min(1.4, pitch - (e.clientY - look.y) * 0.005));
+    look = { x: e.clientX, y: e.clientY };
+  }
+});
+const endPointer = () => { if (pc.active) { pc.active = false; } look = null; };
+renderer.domElement.addEventListener('pointerup', endPointer);
+renderer.domElement.addEventListener('pointercancel', endPointer);
+addEventListener('wheel', e => { if (pc.active) { pcDist = Math.max(0.3, Math.min(5, pcDist - e.deltaY * 0.002)); } }, { passive: true });
+let typed = '';
+addEventListener('keydown', e => {
+  if (e.key === 'r' || e.key === 'R') recall();
+  typed = (typed + e.key.toLowerCase()).slice(-8);
+  if (typed === 'infinity') { infinityT = 7; fanfare(); toast('♾️ To infinity… and around again! ♾️'); } // 🤫
+});
+
+// ---------- helpers ----------
+const headPos = v3(0, 1.6, 0), headQuat = new THREE.Quaternion(), headFwd = v3(0, 0, -1), home = v3();
+function recall() {
+  burst(pos, 25, 1, true);
+  pos.copy(headPos).addScaledVector(headFwd, 0.5); pos.y = Math.max(R, pos.y - 0.15);
+  vel.set(0, 0, 0); holder = null; burst(pos, 30, 1, true); note(12, 0.1); note(19, 0.1, 0.08);
+}
+
+// ---------- XR session ----------
+const btn = document.getElementById('enter');
+let xrMode = null, sessionStart = 0, scanTold = false, placeDot = false;
+async function setupButton() {
+  if (!navigator.xr) { btn.textContent = '💻 Preview mode (open on your Quest for VR!)'; return; }
+  try {
+    if (await navigator.xr.isSessionSupported('immersive-ar')) xrMode = 'immersive-ar';
+    else if (await navigator.xr.isSessionSupported('immersive-vr')) xrMode = 'immersive-vr';
+  } catch (e) { }
+  if (!xrMode) { btn.textContent = '💻 Preview mode (open on your Quest for VR!)'; return; }
+  btn.disabled = false; btn.textContent = xrMode === 'immersive-ar' ? '🌈 Enter Infinitum (your room!)' : '🌈 Enter Infinitum (VR)';
+}
+setupButton();
+btn.addEventListener('click', async () => {
+  audio();
+  try {
+    const session = await navigator.xr.requestSession(xrMode, {
+      requiredFeatures: ['local-floor'],
+      optionalFeatures: ['hand-tracking', 'plane-detection', 'mesh-detection'], // no depth-sensing on purpose
+    });
+    session.addEventListener('end', onEnd);
+    await renderer.xr.setSession(session);
+    mode = xrMode === 'immersive-ar' ? 'ar' : 'vr';
+    scene.background = mode === 'ar' ? null : BG;
+    roomBox.visible = mode !== 'ar';
+    planeGroup.visible = mode === 'ar';
+    sessionStart = performance.now() / 1000; scanTold = false; placeDot = true;
+    holder = null;
+    setTimeout(() => toast('🤏 Pinch or ✊ fist the dot to grab it, let go while moving to THROW!'), 600);
+  } catch (e) { toast('😵 Could not start VR: ' + (e.message || e)); }
+});
+function onEnd() {
+  mode = 'pc'; scene.background = BG; roomBox.visible = true; panel.visible = false; holder = null;
+  for (const s of Object.values(states)) { s.present = false; s.hv.g.visible = false; s.cv.visible = false; }
+  planes.forEach(d => d.line && planeGroup.remove(d.line)); planes.clear(); meshes.clear(); grid.clear();
+  camera.position.set(0, 1.6, 0.6);
+}
+
+// ---------- main loop ----------
+let last = performance.now() / 1000;
+function loop(time, frame) {
+  const now = performance.now() / 1000, dt = Math.min(1 / 30, now - last); last = now;
+  hue = golden > 0 ? 0.13 : (now * 0.12) % 1;
+  dotCol.setHSL(hue, 1, golden > 0 ? 0.55 : 0.5);
+
+  if (frame) {
+    const ref = renderer.xr.getReferenceSpace();
+    const vp = frame.getViewerPose(ref);
+    if (vp) {
+      const p = vp.transform.position, o = vp.transform.orientation;
+      headPos.set(p.x, p.y, p.z); headQuat.set(o.x, o.y, o.z, o.w);
+      headFwd.set(0, 0, -1).applyQuaternion(headQuat);
+      if (placeDot) { placeDot = false; home.copy(headPos); recall(); }
+    }
+    if (mode === 'ar') {
+      try { updatePlanes(frame, ref); updateMeshes(frame, ref); } catch (e) { }
+      if (!scanTold && now - sessionStart > 5) {
+        scanTold = true;
+        toast(hasRoom() ? `🧱 Room found! ${planes.size} surfaces + ${meshes.size} room mesh. Bounce away!`
+          : '🤔 No room scan found, but the floor still works! Quest Settings > Physical Space > Space Setup to scan your room.');
+      }
+    }
+    const seen = new Set();
+    for (const src of frame.session.inputSources) {
+      const key = src.handedness + (src.hand ? '-h' : '-c'); const s = getState(key);
+      s.kind = src.hand ? 'hand' : 'ctrl';
+      s.present = src.hand ? readHand(s, src, frame, ref) : readCtrl(s, src, frame, ref);
+      if (s.present) { seen.add(key); trackVel(s, now); }
+    }
+    for (const s of Object.values(states)) {
+      if (s.kind === 'pc') continue;
+      if (!seen.has(s.key)) s.present = false;
+      s.hv.g.visible = s.present && s.kind === 'hand';
+      s.cv.visible = s.present && s.kind === 'ctrl';
+    }
+  } else {
+    camera.rotation.set(pitch, yaw, 0);
+    headPos.copy(camera.position); headQuat.copy(camera.quaternion); headFwd.set(0, 0, -1).applyQuaternion(headQuat);
+    if (pc.active) trackVel(pc, now);
+  }
+
+  // grab / hold / release
+  tryGrab(now);
+  if (holder) {
+    const s = states[holder];
+    if (!s || !s.present || !s.active) release(s, now);
+    else { pos.lerp(s.point, 1 - Math.exp(-30 * dt)); vel.copy(s.vel); }
+  }
+  // hands swat the dot when not holding it
+  for (const s of Object.values(states)) {
+    if (!s.present || s.key === holder || s.kind === 'pc') continue;
+    if (s.kind === 'hand') { swat(s.palm, 0.04, s.vel); swat(s.J[9], 0.012, s.vel); swat(s.J[14], 0.012, s.vel); }
+    else swat(s.point, 0.035, s.vel);
+  }
+  // both hands pinching far from the dot = call it back
+  const hands = Object.values(states).filter(s => s.present && s.kind !== 'pc');
+  const left = hands.find(s => s.key.startsWith('left')), right = hands.find(s => s.key.startsWith('right'));
+  if (left && right && left.active && right.active && !holder && left.point.distanceTo(pos) > 0.3 && right.point.distanceTo(pos) > 0.3) {
+    recallT += dt; if (recallT > 0.7) { recallT = -9; recall(); }
+  } else if (!(left && right && left.active && right.active)) recallT = 0;
+  // clap x3 🤫
+  if (left && right && left.kind === 'hand' && right.kind === 'hand') {
+    const d = left.palm.distanceTo(right.palm);
+    if (!clapped && d < 0.075 && !left.fist && !right.fist) {
+      clapped = true; clapTimes.push(now); while (clapTimes.length && now - clapTimes[0] > 2) clapTimes.shift();
+      burst(_a.copy(left.palm).lerp(right.palm, 0.5), 8, 0.7, true);
+      if (clapTimes.length >= 3) { clapTimes.length = 0; disco = 15; fanfare(); toast('🪩 DISCO DOT! 🪩'); }
+    } else if (clapped && d > 0.15) clapped = false;
+  }
+
+  // physics
+  if (infinityT > 0) {
+    infinityT -= dt; const t = (7 - infinityT) * 1.6, s = 0.35;
+    const c = v3(headPos.x, headPos.y - 0.1, headPos.z).addScaledVector(headFwd, 0.9);
+    const right3 = v3(1, 0, 0).applyQuaternion(headQuat);
+    const den = 1 + Math.sin(t) ** 2;
+    _a.copy(c).addScaledVector(right3, s * Math.cos(t) / den).add(_b.set(0, s * Math.sin(t) * Math.cos(t) / den, 0));
+    vel.subVectors(_a, pos).divideScalar(Math.max(dt, 1e-3)).clampLength(0, MAXV); pos.copy(_a);
+    if (infinityT <= 0) { vel.set(0, 0, 0); holder = null; }
+  } else if (!holder) step(dt);
+
+  // golden & disco timers
+  if (golden > 0) { golden -= dt; if (golden <= 0) toast('🌈 Back to rainbow!'); }
+  if (disco > 0) {
+    disco -= dt; orbiters.visible = true; orbiters.position.copy(pos);
+    orbiters.children.forEach((m, i) => {
+      const a = now * 2.2 + i / 12 * Math.PI * 2, tilt = (i % 3) * 1.05;
+      m.position.set(Math.cos(a) * 0.14, Math.sin(a) * Math.sin(tilt) * 0.14, Math.sin(a) * Math.cos(tilt) * 0.14);
+    });
+  } else orbiters.visible = false;
+
+  // visuals
+  dot.position.copy(pos);
+  core.material.color.copy(dotCol).lerp(_c.set(0xffffff), 0.3);
+  halo.material.color.copy(dotCol);
+  const held = !!holder;
+  halo.scale.setScalar(R * (held ? 8.5 : 7) * (1 + Math.sin(now * 5) * 0.08));
+  trailUpdate(dt); burstUpdate(dt); rippleUpdate(dt);
+  for (const d of planes.values()) if (d.line) {
+    d.flash = Math.max(0, d.flash - dt * 1.5);
+    d.line.material.opacity = 0.1 + d.flash * 0.8; d.line.material.color.copy(dotCol).lerp(_c.set(0xffffff), 0.5);
+  }
+  if (toastT > 0) {
+    toastT -= dt;
+    if (renderer.xr.isPresenting) {
+      panel.visible = toastT > 0;
+      _a.copy(headPos).addScaledVector(headFwd, 0.8); _a.y -= 0.15;
+      panel.position.lerp(_a, panel.userData.on ? 1 - Math.exp(-6 * dt) : 1); panel.userData.on = toastT > 0;
+      panel.quaternion.slerp(headQuat, 1 - Math.exp(-6 * dt));
+    }
+  } else { panel.visible = false; panel.userData.on = false; }
+
+  renderer.render(scene, camera);
+}
+renderer.setAnimationLoop(loop);
+</script>
+</body>
+</html>
