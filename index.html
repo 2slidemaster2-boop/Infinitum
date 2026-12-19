@@ -174,12 +174,22 @@ const hasRoom = () => planes.size > 0 || grid.size > 0;
 // ---------- the rainbow dots ----------
 const coreGeo = new THREE.SphereGeometry(R, 20, 12);
 const dots = [];
+// one packed blob: random spots in a small ball, each touching-close but never overlapping
+const BLOB = [];
+for (let tries = 0; BLOB.length < DOTN && tries < 50000; tries++) {
+  const br = 0.03 + BLOB.length * 0.0004;
+  const p = v3(Math.random() * 2 - 1, Math.random() * 2 - 1, Math.random() * 2 - 1).multiplyScalar(br);
+  if (p.length() > br) continue;
+  if (BLOB.every(q => q.distanceTo(p) >= 2 * R * 1.02)) BLOB.push(p);
+}
+while (BLOB.length < DOTN) BLOB.push(v3((Math.random() - .5) * .1, (Math.random() - .5) * .1, (Math.random() - .5) * .1));
+const BLOB_HOME = v3(0, 1.3, -0.6);
 for (let i = 0; i < DOTN; i++) {
   const g = new THREE.Group(); scene.add(g);
   const core = new THREE.Mesh(coreGeo, new THREE.MeshBasicMaterial({ color: 0xffffff }));
-  const halo = new THREE.Sprite(new THREE.SpriteMaterial({ map: GLOW, color: 0xff0000, ...ADD }));
-  halo.scale.setScalar(R * 12); g.add(core, halo);
-  dots.push({ i, g, core, halo, pos: v3(-0.2 + (i % 10) * 0.045, 1.2 + Math.floor(i / 10) * 0.045, -0.6 - (i % 3) * 0.03), vel: v3(), col: new THREE.Color(), hue: 0, off: i / DOTN, holder: null });
+  const halo = new THREE.Sprite(new THREE.SpriteMaterial({ map: GLOW, color: 0xff0000, ...ADD, opacity: 0.3 }));
+  halo.scale.setScalar(R * 8); g.add(core, halo);
+  dots.push({ i, g, core, halo, pos: BLOB_HOME.clone().add(BLOB[i]), vel: v3(), col: new THREE.Color(), hue: 0, off: i / DOTN, holder: null });
 }
 // "current dot" (the physics helpers below work on whichever dot is selected)
 let cur = dots[0], pos = cur.pos, vel = cur.vel, dotCol = cur.col, hue = 0;
@@ -568,12 +578,11 @@ addEventListener('keydown', e => {
 const headPos = v3(0, 1.6, 0), headQuat = new THREE.Quaternion(), headFwd = v3(0, 0, -1), home = v3();
 const _rt = v3();
 function recall() {
-  // all dots line up in a little arc in front of you
-  _rt.set(1, 0, 0).applyQuaternion(headQuat); _rt.y = 0; _rt.normalize();
+  // all dots come back as one clumped blob in front of you
+  _rt.copy(headPos).addScaledVector(headFwd, 0.45); _rt.y = Math.max(0.1, _rt.y - 0.15);
   for (const d of dots) {
     sel(d);
-    pos.copy(headPos).addScaledVector(headFwd, 0.45).addScaledVector(_rt, ((d.i % 10) - 4.5) * 0.03);
-    pos.y = Math.max(R, pos.y - 0.25 + Math.floor(d.i / 10) * 0.03);
+    pos.copy(_rt).add(BLOB[d.i]);
     vel.set(0, 0, 0); d.holder = null; if (d.i % 5 === 0) burst(pos, 4, 0.5, true);
   }
   note(12, 0.1); note(19, 0.1, 0.08);
@@ -729,7 +738,7 @@ function loop(time, frame) {
     d.g.position.copy(d.pos);
     d.core.material.color.copy(d.col).lerp(_c.set(0xffffff), 0.3);
     d.halo.material.color.copy(d.col);
-    d.halo.scale.setScalar(R * (d.holder ? 11 : 9) * (1 + Math.sin(now * 5 + d.i) * 0.08));
+    d.halo.scale.setScalar(R * (d.holder ? 11 : 8) * (1 + Math.sin(now * 5 + d.i) * 0.08));
   }
   burstUpdate(dt); rippleUpdate(dt);
   for (const d of planes.values()) if (d.line) {
