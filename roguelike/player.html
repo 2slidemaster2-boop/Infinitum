@@ -1,0 +1,501 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
+<title>Void Forger 🧍 player model</title>
+<style>
+html,body{margin:0;height:100%;overflow:hidden;background:#07041a;font-family:system-ui,-apple-system,"Segoe UI",sans-serif;color:#fff}
+canvas{display:block;touch-action:none}
+#title{position:fixed;top:12px;left:0;right:0;text-align:center;pointer-events:none}
+#title b{display:block;font-size:30px;font-weight:900;letter-spacing:6px;background:linear-gradient(90deg,#3bf0ff,#9b5cff,#ff4fd8);-webkit-background-clip:text;background-clip:text;color:transparent}
+#title span{font-size:13px;opacity:.75}
+#ui{position:fixed;left:0;right:0;bottom:18px;display:flex;flex-wrap:wrap;justify-content:center;gap:8px;padding:0 8px}
+#ui button{font-size:16px;font-weight:800;padding:10px 16px;border:2px solid #3bf0ff88;border-radius:999px;background:#140a30cc;color:#fff;cursor:pointer}
+#ui button:hover{background:#2a1460}
+#ui button.on{background:#3bf0ff;color:#07041a}
+#toast{position:fixed;top:78px;left:50%;transform:translateX(-50%);background:#140a28dd;padding:10px 18px;border-radius:14px;font-size:16px;opacity:0;transition:opacity .3s;pointer-events:none;text-align:center;max-width:90vw}
+</style>
+</head>
+<body>
+<div id="title"><b>VOID FORGER</b><span>the player 🧍 · drag to spin · scroll to zoom</span></div>
+<div id="toast"></div>
+<div id="ui">
+  <button id="bIdle" class="on">😌 Idle</button>
+  <button id="bWave">👋 Wave</button>
+  <button id="bHammer">🔨 Hammer</button>
+  <button id="bDance">💃 Dance</button>
+  <button id="bColor">🎨 Hoodie color</button>
+</div>
+<script type="importmap">{"imports":{"three":"https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js","three/addons/":"https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/"}}</script>
+<script type="module">
+import * as THREE from 'three';
+import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+
+const $ = id => document.getElementById(id);
+const renderer = new THREE.WebGLRenderer({ antialias: true, preserveDrawingBuffer: true });
+renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+renderer.setSize(innerWidth, innerHeight);
+renderer.shadowMap.enabled = true;
+renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+renderer.toneMapping = THREE.ACESFilmicToneMapping;
+document.body.appendChild(renderer.domElement);
+
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(0x07041a);
+const camera = new THREE.PerspectiveCamera(40, innerWidth / innerHeight, 0.05, 300);
+camera.position.set(1.6, 1.45, 3.1);
+const controls = new OrbitControls(camera, renderer.domElement);
+controls.target.set(0, 0.95, 0);
+controls.enableDamping = true;
+controls.minDistance = 1.0; controls.maxDistance = 7;
+controls.maxPolarAngle = Math.PI * 0.62;
+controls.enablePan = false;
+
+// ---------- lights ----------
+scene.add(new THREE.HemisphereLight(0xbfb4ff, 0x20103a, 0.9));
+const key = new THREE.DirectionalLight(0xfff1dd, 2.2);
+key.position.set(2.5, 4, 3); key.castShadow = true;
+key.shadow.mapSize.set(2048, 2048);
+Object.assign(key.shadow.camera, { left: -1.5, right: 1.5, top: 2.5, bottom: -0.5, near: 0.5, far: 12 });
+key.shadow.bias = -0.0004; key.shadow.normalBias = 0.02;
+scene.add(key);
+const rim = new THREE.DirectionalLight(0x3bf0ff, 1.6); rim.position.set(-3, 2.5, -3); scene.add(rim);
+const rim2 = new THREE.DirectionalLight(0xff4fd8, 0.8); rim2.position.set(3, 1.5, -2.5); scene.add(rim2);
+
+// ---------- the void ----------
+{
+  const n = 1800, p = new Float32Array(n * 3);
+  for (let i = 0; i < n; i++) { const v = new THREE.Vector3().randomDirection().multiplyScalar(60 + Math.random() * 80); p.set([v.x, v.y, v.z], i * 3); }
+  const g = new THREE.BufferGeometry(); g.setAttribute('position', new THREE.BufferAttribute(p, 3));
+  scene.add(new THREE.Points(g, new THREE.PointsMaterial({ color: 0xffffff, size: 0.3 })));
+}
+// glowing starter tile he stands on
+function tileTex() {
+  const c = document.createElement('canvas'); c.width = c.height = 256; const x = c.getContext('2d');
+  x.fillStyle = '#1a1d55'; x.fillRect(0, 0, 256, 256);
+  x.strokeStyle = '#3bf0ff'; x.lineWidth = 10; x.shadowColor = '#3bf0ff'; x.shadowBlur = 24; x.strokeRect(14, 14, 228, 228);
+  x.lineWidth = 3; x.globalAlpha = .5; x.strokeRect(46, 46, 164, 164);
+  const t = new THREE.CanvasTexture(c); t.colorSpace = THREE.SRGBColorSpace; return t;
+}
+const tile = new THREE.Mesh(new THREE.BoxGeometry(1.4, 0.14, 1.4), [
+  new THREE.MeshStandardMaterial({ color: 0x232870, roughness: .6 }), new THREE.MeshStandardMaterial({ color: 0x232870, roughness: .6 }),
+  new THREE.MeshStandardMaterial({ map: tileTex(), emissive: 0x3bf0ff, emissiveIntensity: .25, emissiveMap: tileTex(), roughness: .5 }),
+  new THREE.MeshStandardMaterial({ color: 0x232870 }), new THREE.MeshStandardMaterial({ color: 0x232870, roughness: .6 }), new THREE.MeshStandardMaterial({ color: 0x232870, roughness: .6 })]);
+tile.position.y = -0.07; tile.receiveShadow = true; scene.add(tile);
+// floating crystal shards nearby
+const shards = [];
+for (let i = 0; i < 7; i++) {
+  const s = new THREE.Mesh(new THREE.OctahedronGeometry(0.07 + Math.random() * 0.05), new THREE.MeshStandardMaterial({ color: 0x7ff6ff, emissive: 0x18a8c8, emissiveIntensity: 1.2, roughness: .2, metalness: .3 }));
+  const a = i / 7 * Math.PI * 2 + 0.4; s.userData = { a, r: 1.4 + Math.random() * 0.8, y: 0.4 + Math.random() * 1.6, sp: 0.1 + Math.random() * 0.15 };
+  scene.add(s); shards.push(s);
+}
+
+// ---------- materials ----------
+const M = (color, o = {}) => new THREE.MeshStandardMaterial(Object.assign({ color, roughness: .75 }, o));
+const skin = M(0xc58c64, { roughness: .6 });
+const skinDark = M(0xa8714e, { roughness: .6 });
+const hoodie = M(0x2b2f7a, { roughness: .85 });
+const hoodieDark = M(0x1d205a, { roughness: .9 });
+const glow = M(0x3bf0ff, { emissive: 0x3bf0ff, emissiveIntensity: 1.6, roughness: .3 });
+const pants = M(0x3b3f46, { roughness: .9 });
+const pantsDark = M(0x2b2e33, { roughness: .9 });
+const boot = M(0x5a3a26, { roughness: .7 });
+const sole = M(0x1b1b1f, { roughness: .9 });
+const glove = M(0x26262c, { roughness: .8 });
+const scarfM = M(0xff7a2f, { roughness: .9 });
+const hairM = M(0x2a1a12, { roughness: .8 });
+const leather = M(0x6b4423, { roughness: .6 });
+const metal = M(0xb9c2cc, { metalness: .9, roughness: .3 });
+const brass = M(0xd8a13a, { metalness: .8, roughness: .35 });
+const white = M(0xf8f8f8, { roughness: .3 });
+const irisM = M(0x3a8f6a, { roughness: .3 });
+const black = M(0x0a0a0a, { roughness: .2 });
+const lipM = M(0x9a5642, { roughness: .5 });
+const lensM = M(0x58e6ff, { emissive: 0x1aa0c0, emissiveIntensity: .6, metalness: .2, roughness: .05, transparent: true, opacity: .8 });
+const crystalM = M(0x7ff6ff, { emissive: 0x3bf0ff, emissiveIntensity: 2, roughness: .1, transparent: true, opacity: .92 });
+const glassM = M(0xffffff, { roughness: .05, transparent: true, opacity: .2 });
+
+// ---------- helpers ----------
+const all = [];
+function mesh(geo, mat, parent, x = 0, y = 0, z = 0) {
+  const m = new THREE.Mesh(geo, mat); m.position.set(x, y, z); m.castShadow = true; m.receiveShadow = true;
+  parent.add(m); all.push(m); return m;
+}
+const grp = (parent, x = 0, y = 0, z = 0) => { const g = new THREE.Group(); g.position.set(x, y, z); parent.add(g); return g; };
+function limb(r, len, mat, parent, segs = 14) { // capsule hanging DOWN from its pivot
+  const g = new THREE.CapsuleGeometry(r, len, 6, segs); g.translate(0, -len / 2, 0); return mesh(g, mat, parent);
+}
+const sph = (r, mat, parent, x, y, z, sx = 1, sy = 1, sz = 1, seg = 24) => { const m = mesh(new THREE.SphereGeometry(r, seg, Math.round(seg * .7)), mat, parent, x, y, z); m.scale.set(sx, sy, sz); return m; };
+
+// ---------- the player ----------
+const P = {};
+const root = grp(scene); P.root = root;
+const hips = grp(root, 0, 0.98, 0); P.hips = hips;
+
+// pelvis + belt
+sph(0.17, pants, hips, 0, -0.02, 0, 1, 0.75, 0.72);
+const belt = mesh(new THREE.TorusGeometry(0.163, 0.022, 10, 40), leather, hips, 0, 0.04, 0); belt.rotation.x = Math.PI / 2; belt.scale.set(1, 0.74, 1);
+const buckle = mesh(new THREE.BoxGeometry(0.06, 0.045, 0.012), brass, hips, 0, 0.04, 0.122);
+mesh(new THREE.BoxGeometry(0.03, 0.02, 0.014), leather, hips, 0, 0.04, 0.124);
+// pouches on the belt
+for (const sx of [-1, 1]) {
+  const pouch = mesh(new THREE.BoxGeometry(0.07, 0.08, 0.045), leather, hips, sx * 0.12, -0.0, 0.075); pouch.rotation.y = sx * 0.6;
+  const flap = mesh(new THREE.BoxGeometry(0.074, 0.03, 0.05), M(0x5a381c), hips, sx * 0.12, 0.03, 0.077); flap.rotation.y = sx * 0.6;
+  mesh(new THREE.SphereGeometry(0.008, 8, 6), brass, hips, sx * 0.135, 0.022, 0.104);
+}
+// hammer hanging on left hip
+function makeHammer(parent) {
+  const h = grp(parent);
+  const handle = mesh(new THREE.CylinderGeometry(0.014, 0.017, 0.34, 10), leather, h, 0, -0.12, 0);
+  for (let i = 0; i < 4; i++) mesh(new THREE.TorusGeometry(0.017, 0.004, 6, 12), M(0x2a1a10), h, 0, -0.22 + i * 0.025, 0).rotation.x = Math.PI / 2;
+  const head = mesh(new THREE.BoxGeometry(0.15, 0.06, 0.06), metal, h, 0, 0.05, 0);
+  mesh(new THREE.CylinderGeometry(0.034, 0.034, 0.02, 12), metal, h, 0.085, 0.05, 0).rotation.z = Math.PI / 2;
+  const claw = mesh(new THREE.ConeGeometry(0.03, 0.07, 4), metal, h, -0.1, 0.05, 0); claw.rotation.z = Math.PI / 2;
+  mesh(new THREE.BoxGeometry(0.11, 0.012, 0.064), glow, h, 0, 0.05, 0);
+  return h;
+}
+const beltHammer = makeHammer(hips); beltHammer.position.set(-0.19, -0.02, 0.02); beltHammer.rotation.set(0, 0, 0.12);
+
+// spine + chest
+const spine = grp(hips, 0, 0.06, 0); P.spine = spine;
+const torsoPts = [[0.001, 0], [0.155, 0], [0.16, 0.08], [0.175, 0.18], [0.198, 0.28], [0.205, 0.34], [0.19, 0.39], [0.13, 0.43], [0.06, 0.45], [0.001, 0.45]].map(([r, y]) => new THREE.Vector2(r, y));
+const torso = mesh(new THREE.LatheGeometry(torsoPts, 32), hoodie, spine); torso.scale.z = 0.66;
+// hoodie pocket + zipper + seams
+const pocket = mesh(new THREE.BoxGeometry(0.2, 0.09, 0.02), hoodieDark, spine, 0, 0.09, 0.105); pocket.rotation.x = -0.12;
+mesh(new THREE.BoxGeometry(0.01, 0.31, 0.012), glow, spine, 0, 0.27, 0.128).rotation.x = -0.12;
+mesh(new THREE.BoxGeometry(0.014, 0.02, 0.016), metal, spine, 0, 0.38, 0.122);
+const hem = mesh(new THREE.TorusGeometry(0.158, 0.014, 8, 40), hoodieDark, spine, 0, 0.0, 0); hem.rotation.x = Math.PI / 2; hem.scale.set(1, 0.68, 1);
+// chest emblem (little anvil)
+{
+  const c = document.createElement('canvas'); c.width = c.height = 128; const x = c.getContext('2d');
+  x.fillStyle = '#3bf0ff'; x.shadowColor = '#3bf0ff'; x.shadowBlur = 10;
+  x.beginPath(); x.moveTo(18, 48); x.lineTo(110, 48); x.lineTo(96, 66); x.lineTo(78, 66); x.lineTo(84, 92); x.lineTo(44, 92); x.lineTo(50, 66); x.lineTo(30, 66); x.closePath(); x.fill();
+  x.fillRect(36, 96, 56, 10);
+  const t = new THREE.CanvasTexture(c); t.colorSpace = THREE.SRGBColorSpace;
+  const em = mesh(new THREE.PlaneGeometry(0.07, 0.07), new THREE.MeshBasicMaterial({ map: t, transparent: true }), spine, 0.085, 0.3, 0.128);
+  em.rotation.set(-0.15, 0.3, 0); em.castShadow = false;
+}
+// folded hood behind the neck
+const hood = mesh(new THREE.TorusGeometry(0.095, 0.045, 10, 24, Math.PI * 1.3), hoodie, spine, 0, 0.43, -0.03);
+hood.rotation.set(Math.PI / 2 + 0.3, 0, Math.PI * 0.85); hood.scale.set(1.15, 1, 0.8);
+sph(0.1, hoodieDark, spine, 0, 0.4, -0.11, 1.2, 0.7, 0.5);
+// scarf
+const scarf = mesh(new THREE.TorusGeometry(0.075, 0.035, 10, 28), scarfM, spine, 0, 0.455, 0.0); scarf.rotation.x = Math.PI / 2 - 0.1;
+const scarfTail = grp(spine, 0.05, 0.44, 0.06); P.scarfTail = scarfTail;
+const st1 = mesh(new THREE.BoxGeometry(0.06, 0.16, 0.018), scarfM, scarfTail, 0, -0.08, 0); st1.rotation.z = 0.15;
+for (let i = 0; i < 3; i++) mesh(new THREE.BoxGeometry(0.008, 0.02, 0.02), scarfM, scarfTail, -0.02 + i * 0.02 + 0.012, -0.165, 0);
+for (let i = 0; i < 2; i++) mesh(new THREE.BoxGeometry(0.062, 0.008, 0.02), M(0xffc04d), scarfTail, 0.006, -0.12 + i * 0.03, 0.001).rotation.z = 0.15;
+
+// backpack forge with void crystal
+const pack = grp(spine, 0, 0.25, -0.15); P.pack = pack;
+{
+  const body = mesh(new THREE.CapsuleGeometry(0.1, 0.14, 6, 16), M(0x4a4f5c, { metalness: .5, roughness: .45 }), pack); body.scale.set(1.25, 1, 0.65);
+  mesh(new THREE.BoxGeometry(0.2, 0.025, 0.09), M(0x33363f, { metalness: .6, roughness: .4 }), pack, 0, -0.02, -0.04);
+  for (const sx of [-1, 1]) {
+    mesh(new THREE.CylinderGeometry(0.012, 0.012, 0.22, 8), brass, pack, sx * 0.13, 0.0, -0.01);
+    const strap = mesh(new THREE.TorusGeometry(0.1, 0.012, 6, 20, Math.PI), leather, spine, sx * 0.1, 0.25, -0.02); strap.rotation.set(0, Math.PI / 2, Math.PI / 2 + 0.1); strap.scale.set(1.4, 1, 1.25);
+  }
+  // vent grill
+  for (let i = 0; i < 4; i++) mesh(new THREE.BoxGeometry(0.12, 0.01, 0.01), black, pack, 0, -0.05 + i * 0.025, -0.07);
+  // crystal tube on top
+  const cap = mesh(new THREE.CylinderGeometry(0.05, 0.055, 0.025, 16), brass, pack, 0, 0.17, 0);
+  mesh(new THREE.CylinderGeometry(0.045, 0.045, 0.14, 16, 1, true), glassM, pack, 0, 0.25, 0);
+  mesh(new THREE.CylinderGeometry(0.05, 0.05, 0.02, 16), brass, pack, 0, 0.33, 0);
+  P.crystal = mesh(new THREE.OctahedronGeometry(0.035), crystalM, pack, 0, 0.25, 0); P.crystal.scale.y = 1.6;
+  const pl = new THREE.PointLight(0x3bf0ff, 0.6, 1.2); pl.position.set(0, 0.25, 0); pack.add(pl); P.packLight = pl;
+}
+
+// neck + head
+const neck = grp(spine, 0, 0.44, 0.0); P.neck = neck;
+mesh(new THREE.CylinderGeometry(0.047, 0.055, 0.1, 14), skin, neck, 0, 0.03, 0);
+const head = grp(neck, 0, 0.1, 0.01); P.head = head;
+sph(0.105, skin, head, 0, 0.09, 0, 0.92, 1.12, 1.0, 32);         // skull
+sph(0.08, skin, head, 0, 0.025, 0.025, 0.95, 0.85, 1.0, 24);      // jaw/cheeks
+sph(0.035, skin, head, 0, -0.012, 0.06, 1.2, 0.8, 0.9);           // chin
+for (const sx of [-1, 1]) {
+  sph(0.024, skin, head, sx * 0.096, 0.08, -0.005, 0.5, 1.0, 0.75); // ears
+  sph(0.011, skinDark, head, sx * 0.104, 0.08, -0.002, 0.4, 0.7, 0.55);
+}
+// nose
+const nose = mesh(new THREE.ConeGeometry(0.014, 0.04, 10), skin, head, 0, 0.072, 0.108); nose.rotation.x = Math.PI * 0.43;
+sph(0.013, skin, head, 0, 0.058, 0.112, 1.2, 0.9, 1);
+for (const sx of [-1, 1]) sph(0.005, skinDark, head, sx * 0.009, 0.052, 0.114);
+// mouth (smile) + lips
+const smile = mesh(new THREE.TorusGeometry(0.026, 0.0055, 8, 20, Math.PI * 0.8), lipM, head, 0, 0.03, 0.1); smile.rotation.z = Math.PI * 1.1; P.smile = smile;
+// eyes
+P.eyes = []; P.lids = []; P.spirals = [];
+function spiralTex() {
+  const c = document.createElement('canvas'); c.width = c.height = 64; const x = c.getContext('2d');
+  x.strokeStyle = '#111'; x.lineWidth = 4; x.beginPath();
+  for (let a = 0; a < Math.PI * 6; a += 0.2) { const r = a * 1.6; x.lineTo(32 + Math.cos(a) * r, 32 + Math.sin(a) * r); }
+  x.stroke(); const t = new THREE.CanvasTexture(c); return t;
+}
+const spT = spiralTex();
+for (const sx of [-1, 1]) {
+  const e = grp(head, sx * 0.036, 0.098, 0.09); P.eyes.push(e);
+  sph(0.019, white, e, 0, 0, 0, 1, 0.9, 0.7);
+  const iris = grp(e, 0, 0, 0.011); P.eyes[P.eyes.length - 1].userData.iris = iris;
+  sph(0.0105, irisM, iris, 0, 0, 0, 1, 1, 0.45);
+  sph(0.005, black, iris, 0, 0, 0.004, 1, 1, 0.5);
+  sph(0.0022, white, iris, 0.004, 0.004, 0.006);
+  const lid = sph(0.0205, skin, e, 0, 0, 0.001, 1.02, 0.95, 0.78); lid.visible = false; P.lids.push(lid);
+  const brow = mesh(new THREE.BoxGeometry(0.034, 0.007, 0.01), hairM, head, sx * 0.037, 0.126, 0.097); brow.rotation.z = -sx * 0.12; brow.userData.sx = sx;
+  (P.brows ||= []).push(brow);
+  const sp = mesh(new THREE.PlaneGeometry(0.034, 0.034), new THREE.MeshBasicMaterial({ map: spT, transparent: true }), e, 0, 0, 0.0145); sp.visible = false; sp.castShadow = false; P.spirals.push(sp);
+}
+// hair: big messy clumps
+const hairTop = grp(head, 0, 0.1, 0);
+sph(0.108, hairM, hairTop, 0, 0.045, -0.02, 0.97, 0.75, 1.02, 28);
+sph(0.1, hairM, hairTop, 0, -0.01, -0.04, 1.0, 0.95, 0.95);
+const tufts = [[0, 0.1, 0.05, 0.5, -0.2], [0.04, 0.095, 0.06, 0.4, 0.3], [-0.045, 0.09, 0.055, 0.45, -0.5], [0.02, 0.11, -0.03, -0.3, 0.2], [-0.03, 0.105, -0.05, -0.5, -0.3], [0.06, 0.07, 0.0, 0.1, 0.9], [-0.065, 0.065, 0.0, 0.1, -0.9], [0, 0.08, -0.09, -0.9, 0]];
+for (const [x, y, z, rx, rz] of tufts) { const t = mesh(new THREE.ConeGeometry(0.032, 0.085, 8), hairM, hairTop, x, y, z); t.rotation.set(rx, 0, rz); }
+for (const sx of [-1, 1]) { const fr = mesh(new THREE.ConeGeometry(0.03, 0.07, 8), hairM, hairTop, sx * 0.045, 0.06, 0.07); fr.rotation.set(Math.PI * 0.45, 0, sx * 0.5); }
+// goggles on forehead
+{
+  const strap = mesh(new THREE.TorusGeometry(0.104, 0.009, 6, 40), M(0x2b2b30), head, 0, 0.145, -0.005); strap.rotation.x = Math.PI / 2 - 0.25; strap.scale.set(0.98, 1.08, 1);
+  for (const sx of [-1, 1]) {
+    const g = grp(head, sx * 0.04, 0.16, 0.085); g.rotation.x = -0.6;
+    mesh(new THREE.CylinderGeometry(0.026, 0.028, 0.025, 18), brass, g).rotation.x = Math.PI / 2;
+    mesh(new THREE.CylinderGeometry(0.021, 0.021, 0.027, 18), lensM, g, 0, 0, 0.001).rotation.x = Math.PI / 2;
+  }
+  mesh(new THREE.BoxGeometry(0.025, 0.008, 0.012), brass, head, 0, 0.162, 0.098).rotation.x = -0.6;
+}
+// dizzy stars (secret)
+const dizzy = grp(head, 0, 0.27, 0); dizzy.visible = false; P.dizzy = dizzy;
+for (let i = 0; i < 5; i++) { const s = mesh(new THREE.OctahedronGeometry(0.018), M(0xffe14d, { emissive: 0xffc400, emissiveIntensity: 1.5 }), dizzy); const a = i / 5 * Math.PI * 2; s.position.set(Math.cos(a) * 0.12, 0, Math.sin(a) * 0.12); }
+
+// arms
+function makeArm(sx) {
+  const A = {};
+  const sh = grp(spine, sx * 0.205, 0.37, 0); A.sh = sh;
+  sph(0.07, hoodie, sh, 0, 0, 0, 1, 0.9, 0.9);
+  limb(0.058, 0.2, hoodie, sh);
+  const el = grp(sh, 0, -0.27, 0); A.el = el;
+  sph(0.052, hoodie, el, 0, 0, 0);
+  limb(0.05, 0.18, hoodie, el).scale.set(1, 1, 0.95);
+  mesh(new THREE.TorusGeometry(0.046, 0.012, 8, 20), hoodieDark, el, 0, -0.205, 0).rotation.x = Math.PI / 2;
+  mesh(new THREE.TorusGeometry(0.045, 0.004, 6, 20), glow, el, 0, -0.19, 0).rotation.x = Math.PI / 2;
+  const wr = grp(el, 0, -0.24, 0); A.wr = wr;
+  mesh(new THREE.CylinderGeometry(0.03, 0.034, 0.05, 12), skin, wr, 0, 0.02, 0);
+  // hand: fingerless glove palm, 4 fingers + thumb (pointing down, palm facing body)
+  const hand = grp(wr, 0, -0.01, 0); A.hand = hand;
+  sph(0.045, glove, hand, 0, -0.045, 0, 0.62, 1.0, 1.05);
+  mesh(new THREE.BoxGeometry(0.008, 0.04, 0.07), glow, hand, -sx * 0.026, -0.045, 0);
+  A.fingers = [];
+  const fz = [0.03, 0.01, -0.01, -0.029], fl = [0.034, 0.038, 0.036, 0.028];
+  for (let i = 0; i < 4; i++) {
+    const f = grp(hand, 0, -0.09, fz[i]);
+    const knuckle = sph(0.0105, glove, f, 0, 0.005, 0);
+    limb(0.0095, fl[i] * 0.45, skin, f);
+    const f2 = grp(f, 0, -fl[i] * 0.5, 0);
+    limb(0.0088, fl[i] * 0.4, skin, f2);
+    sph(0.004, M(0xe8c0a8), f2, -sx * 0.008, -fl[i] * 0.42, 0, 0.5, 1, 1);
+    f.rotation.x = 0; A.fingers.push({ f, f2 });
+  }
+  const th = grp(hand, -sx * 0.012, -0.03, 0.04); A.th = th;
+  th.rotation.set(0.6, 0, -sx * 0.25);
+  sph(0.013, glove, th, 0, 0, 0);
+  limb(0.0105, 0.022, skin, th);
+  const th2 = grp(th, 0, -0.03, 0); limb(0.0098, 0.018, skin, th2); A.th2 = th2;
+  return A;
+}
+P.L = makeArm(1); P.R = makeArm(-1);
+const handHammer = makeHammer(P.R.hand); handHammer.position.set(0, -0.35, 0.0); handHammer.rotation.set(Math.PI, Math.PI / 2, 0); handHammer.visible = false;
+
+// legs
+function makeLeg(sx) {
+  const Lg = {};
+  const hp = grp(hips, sx * 0.09, -0.05, 0); Lg.hp = hp;
+  limb(0.078, 0.33, pants, hp);
+  // cargo pocket
+  const cp = mesh(new THREE.BoxGeometry(0.03, 0.09, 0.08), pantsDark, hp, sx * 0.075, -0.25, 0); cp.rotation.z = sx * 0.06;
+  const kn = grp(hp, 0, -0.44, 0); Lg.kn = kn;
+  sph(0.064, pants, kn, 0, 0, 0.004);
+  sph(0.04, pantsDark, kn, 0, 0, 0.045, 1, 1.1, 0.5);
+  limb(0.062, 0.3, pants, kn);
+  const an = grp(kn, 0, -0.42, 0); Lg.an = an;
+  // boot
+  mesh(new THREE.CylinderGeometry(0.066, 0.062, 0.12, 16), boot, an, 0, 0.02, 0);
+  mesh(new THREE.TorusGeometry(0.066, 0.008, 6, 20), M(0x3e2717), an, 0, 0.08, 0).rotation.x = Math.PI / 2;
+  sph(0.065, boot, an, 0, -0.03, 0.05, 1, 0.65, 1.55);
+  const s = mesh(new THREE.BoxGeometry(0.115, 0.024, 0.25), sole, an, 0, -0.06, 0.04);
+  for (let i = 0; i < 3; i++) mesh(new THREE.BoxGeometry(0.09, 0.006, 0.006), M(0xe8e0d0), an, 0, 0.0 - i * 0.022, 0.085 + i * 0.012).rotation.x = -0.6;
+  return Lg;
+}
+P.LL = makeLeg(1); P.RL = makeLeg(-1);
+// feet on the tile: ankle world y must equal ~0.074 so soles touch y=0
+root.updateMatrixWorld(true);
+
+// ---------- poses / animation ----------
+let mode = 'idle', modeT = 0, dizzyT = 0;
+const ui = { bIdle: 'idle', bWave: 'wave', bHammer: 'hammer', bDance: 'dance' };
+for (const id in ui) $(id).onclick = () => setMode(ui[id]);
+function setMode(m) {
+  mode = m; modeT = 0;
+  for (const id in ui) $(id).classList.toggle('on', ui[id] === m);
+  handHammer.visible = m === 'hammer'; beltHammer.visible = m !== 'hammer';
+}
+const hoodieCols = [0x2b2f7a, 0x8a1f3d, 0x1f6b48, 0x6a2c9a, 0xd06a12, 0x222222, 0xe8e8f0];
+let colI = 0;
+$('bColor').onclick = () => {
+  colI = (colI + 1) % hoodieCols.length;
+  const c = new THREE.Color(hoodieCols[colI]); hoodie.color.copy(c); hoodieDark.color.copy(c).multiplyScalar(0.7);
+  burst(new THREE.Vector3(0, 1.3, 0), 0x3bf0ff, 30);
+};
+
+// sparks / particles
+const parts = [];
+const partGeo = new THREE.BoxGeometry(0.015, 0.015, 0.015);
+function burst(pos, color, n) {
+  for (let i = 0; i < n; i++) {
+    const m = new THREE.Mesh(partGeo, new THREE.MeshBasicMaterial({ color })); m.position.copy(pos);
+    m.userData = { v: new THREE.Vector3().randomDirection().multiplyScalar(0.6 + Math.random() * 1.4), life: 0.6 + Math.random() * 0.6 };
+    scene.add(m); parts.push(m);
+  }
+}
+
+const lerp = THREE.MathUtils.lerp;
+let blinkT = 2, lookT = 0, look = { x: 0, y: 0 }, lookTo = { x: 0, y: 0 }, hitDone = false;
+function animate(t, dt) {
+  modeT += dt;
+  const br = Math.sin(t * 2.1) * 0.5 + 0.5; // breathing
+  // reset
+  let hy = 0.98, hipRotY = 0, hipRotZ = 0, spX = 0.02 + br * 0.015, spY = 0, spZ = 0;
+  let L = { shX: 0.05, shZ: 0.12, elX: -0.15, wrX: 0, curl: 0.35 }, R = { shX: 0.05, shZ: -0.12, elX: -0.15, wrX: 0, curl: 0.35, shY: 0 };
+  let LL = { hpX: 0, knX: 0, anX: 0, hpZ: 0.02 }, RL = { hpX: 0, knX: 0, anX: 0, hpZ: -0.02 };
+  let headX = 0, headY = 0, headZ = 0;
+  // idle sway
+  hipRotZ = Math.sin(t * 0.8) * 0.015; hy = 0.98 - br * 0.004;
+  L.shZ += br * 0.02; R.shZ -= br * 0.02;
+  lookT -= dt; if (lookT < 0) { lookT = 1.5 + Math.random() * 2.5; lookTo = { x: (Math.random() - 0.5) * 0.25, y: (Math.random() - 0.5) * 0.8 }; }
+  look.x = lerp(look.x, lookTo.x, dt * 3); look.y = lerp(look.y, lookTo.y, dt * 3);
+  headX = look.x; headY = look.y;
+
+  if (mode === 'wave') {
+    const w = Math.min(1, modeT * 4);
+    R.shZ = lerp(R.shZ, -2.6, w); R.shX = lerp(R.shX, 0.0, w); R.elX = lerp(R.elX, 0, w);
+    R.elZ = Math.sin(t * 9) * 0.45 * w; R.curl = 0.05; R.wrX = 0;
+    headZ = 0.12 * w; headY = 0.15 * w; spZ = 0.06 * w; hipRotZ += 0.03 * w;
+    P.smileBig = true;
+  } else if (mode === 'hammer') {
+    const c = (modeT % 1.3) / 1.3; // swing cycle
+    let up; if (c < 0.55) up = Math.sin(c / 0.55 * Math.PI / 2); else if (c < 0.7) up = 1 - (c - 0.55) / 0.15; else up = 0;
+    R.shX = lerp(-0.4, -2.7, up); R.shZ = -0.15; R.elX = lerp(-1.1, -0.4, up); R.curl = 1.1; R.wrX = lerp(-0.4, 0.3, up);
+    spX = lerp(0.35, -0.1, up); headX = lerp(0.35, 0.05, up); headY = 0;
+    L.shX = -0.5; L.elX = -0.8; L.curl = 0.9;
+    LL.hpX = -0.35; LL.knX = 0.4; LL.anX = -0.05; RL.hpX = 0.15; RL.knX = 0.15; hy = 0.95;
+    if (c >= 0.68 && !hitDone) { hitDone = true; burst(handHammer.children[5].getWorldPosition(new THREE.Vector3()), 0xffb03b, 25); sparkFlash = 1; }
+    if (c < 0.6) hitDone = false;
+    P.smileBig = false;
+  } else if (mode === 'dance') {
+    const b = t * 6.5;
+    hy = 0.96 + Math.abs(Math.sin(b)) * 0.05; hipRotY = Math.sin(b * 0.5) * 0.35; hipRotZ = Math.sin(b) * 0.08;
+    spZ = -Math.sin(b) * 0.1; spY = -hipRotY * 0.5;
+    L.shZ = 1.2 + Math.sin(b) * 0.9; L.elX = -1.4; L.shX = -0.4; L.curl = 1.1;
+    R.shZ = -1.2 + Math.sin(b) * 0.9; R.elX = -1.4; R.shX = -0.4; R.curl = 1.1;
+    LL.hpX = -Math.max(0, Math.sin(b)) * 0.5; LL.knX = Math.max(0, Math.sin(b)) * 0.9;
+    RL.hpX = -Math.max(0, -Math.sin(b)) * 0.5; RL.knX = Math.max(0, -Math.sin(b)) * 0.9;
+    headZ = Math.sin(b) * 0.15; headY = Math.sin(b * 0.5) * 0.3;
+    P.smileBig = true;
+  } else P.smileBig = false;
+
+  if (dizzyT > 0) { dizzyT -= dt; headZ += Math.sin(t * 7) * 0.25; hipRotZ += Math.sin(t * 3.5) * 0.06; spZ += Math.sin(t * 3.5 + 1) * 0.08; }
+  P.dizzy.visible = dizzyT > 0; P.dizzy.rotation.y += dt * 4;
+  P.spirals.forEach(s => { s.visible = dizzyT > 0; s.rotation.z -= dt * 8; });
+
+  // apply
+  P.hips.position.y = hy; P.hips.rotation.set(0, hipRotY, hipRotZ);
+  P.spine.rotation.set(spX, spY, spZ);
+  P.neck.rotation.set(headX * 0.4, headY * 0.4, headZ * 0.4);
+  P.head.rotation.set(headX * 0.6, headY * 0.6, headZ * 0.6);
+  for (const [A, p, sx] of [[P.L, L, 1], [P.R, R, -1]]) {
+    A.sh.rotation.set(p.shX, p.shY || 0, p.shZ);
+    A.el.rotation.set(p.elX, 0, p.elZ || 0);
+    A.wr.rotation.set(p.wrX, 0, 0);
+    A.fingers.forEach(({ f, f2 }, i) => { f.rotation.z = -sx * p.curl * (1 + i * 0.08); f2.rotation.z = -sx * p.curl * 1.2; });
+    A.th.rotation.x = 0.6 + p.curl * 0.3;
+  }
+  // keep feet planted: compensate legs for hip height
+  const drop = 0.98 - hy;
+  for (const [Lg, p] of [[P.LL, LL], [P.RL, RL]]) {
+    const bend = Math.acos(THREE.MathUtils.clamp(1 - drop / 0.43, -1, 1));
+    Lg.hp.rotation.set(p.hpX - bend * 0.5 - hipRotZ * 0, 0, p.hpZ - hipRotZ);
+    Lg.kn.rotation.x = p.knX + bend;
+    Lg.an.rotation.x = p.anX - bend * 0.5 - (p.hpX + p.knX) * 0.6 * (mode === 'dance' ? 0 : 1);
+    Lg.hp.rotation.y = -hipRotY;
+  }
+  // face
+  blinkT -= dt;
+  const blink = blinkT < 0.12 ? 1 : 0; if (blinkT < 0) blinkT = 2 + Math.random() * 3;
+  P.lids.forEach(l => { l.visible = blink > 0; });
+  P.eyes.forEach(e => { e.userData.iris.position.x = look.y * 0.006; e.userData.iris.position.y = -look.x * 0.01; });
+  P.smile.scale.setScalar(lerp(P.smile.scale.x, P.smileBig ? 1.3 : 1, dt * 6));
+  P.brows.forEach(b => { b.position.y = 0.126 + (P.smileBig ? 0.006 : 0) + (dizzyT > 0 ? 0.008 : 0); });
+  // scarf flutter + crystal
+  P.scarfTail.rotation.set(0.1 + Math.sin(t * 2.3) * 0.08, 0, 0.1 + Math.sin(t * 3.1) * 0.12 + (mode === 'dance' ? Math.sin(t * 6.5) * 0.3 : 0));
+  P.crystal.rotation.y += dt * 1.5; P.crystal.position.y = 0.25 + Math.sin(t * 2) * 0.012;
+  P.packLight.intensity = 0.5 + Math.sin(t * 3) * 0.2 + (goldCrystal ? 0.4 : 0);
+}
+
+// ---------- secrets ----------
+let goldCrystal = false, crystalClicks = 0, sparkFlash = 0;
+const ray = new THREE.Raycaster(), mouse = new THREE.Vector2();
+let downAt = null;
+renderer.domElement.addEventListener('pointerdown', e => downAt = [e.clientX, e.clientY]);
+renderer.domElement.addEventListener('pointerup', e => {
+  if (!downAt || Math.hypot(e.clientX - downAt[0], e.clientY - downAt[1]) > 6) return;
+  mouse.set(e.clientX / innerWidth * 2 - 1, -e.clientY / innerHeight * 2 + 1); ray.setFromCamera(mouse, camera);
+  const hit = ray.intersectObjects(all, false)[0];
+  if (!hit) return;
+  if (hit.object === P.crystal) {
+    crystalClicks++;
+    burst(P.crystal.getWorldPosition(new THREE.Vector3()), goldCrystal ? 0xffd84d : 0x3bf0ff, 10);
+    if (crystalClicks === 5 && !goldCrystal) {
+      goldCrystal = true;
+      crystalM.color.set(0xffe14d); crystalM.emissive.set(0xffb000); P.packLight.color.set(0xffc400);
+      burst(P.crystal.getWorldPosition(new THREE.Vector3()), 0xffd84d, 60);
+      toast('🤫 SECRET FOUND! The crystal went GOLDEN ✨');
+    }
+  } else if (mode === 'idle') { setMode('wave'); setTimeout(() => mode === 'wave' && setMode('idle'), 2500); }
+});
+// spin him super fast = dizzy
+let lastAz = controls.getAzimuthalAngle(), spinAcc = 0, dizzyFound = false;
+function checkSpin(dt) {
+  const az = controls.getAzimuthalAngle(); let d = az - lastAz; lastAz = az;
+  if (d > Math.PI) d -= Math.PI * 2; if (d < -Math.PI) d += Math.PI * 2;
+  spinAcc = spinAcc * Math.exp(-dt * 0.6) + Math.abs(d);
+  if (spinAcc > Math.PI * 5 && dizzyT <= 0) {
+    dizzyT = 5; spinAcc = 0;
+    toast(dizzyFound ? '😵‍💫 Dizzy again!' : '🤫 SECRET FOUND! You spun him so fast he got dizzy 😵‍💫');
+    dizzyFound = true;
+  }
+}
+
+let toastTimer;
+function toast(msg) { // stays up long enough to read (~138 wpm)
+  const el = $('toast'); el.textContent = msg; el.style.opacity = 1;
+  clearTimeout(toastTimer); toastTimer = setTimeout(() => el.style.opacity = 0, Math.max(2500, msg.split(' ').length / 2.3 * 1000 + 1000));
+}
+
+// ---------- loop ----------
+const clock = new THREE.Clock();
+let T = 0;
+function frame(dt) {
+  T += dt;
+  animate(T, dt);
+  checkSpin(dt);
+  for (const s of shards) { const u = s.userData; u.a += dt * u.sp; s.position.set(Math.cos(u.a) * u.r, u.y + Math.sin(T * 1.3 + u.a * 3) * 0.08, Math.sin(u.a) * u.r); s.rotation.y += dt * 1.2; s.rotation.x += dt * 0.5; }
+  for (let i = parts.length - 1; i >= 0; i--) {
+    const m = parts[i], u = m.userData; u.life -= dt; u.v.y -= dt * 2.5; m.position.addScaledVector(u.v, dt); m.rotation.x += dt * 8;
+    m.scale.setScalar(Math.max(0.01, u.life * 1.5));
+    if (u.life <= 0) { scene.remove(m); m.material.dispose(); parts.splice(i, 1); }
+  }
+  controls.update();
+}
+renderer.setAnimationLoop(() => { frame(Math.min(clock.getDelta(), 0.05)); renderer.render(scene, camera); });
+addEventListener('resize', () => { camera.aspect = innerWidth / innerHeight; camera.updateProjectionMatrix(); renderer.setSize(innerWidth, innerHeight); });
+window.VF = { P, setMode, frame, camera, controls, renderer, scene, render: () => renderer.render(scene, camera), setDizzy: s => dizzyT = s };
+</script>
+</body>
+</html>
