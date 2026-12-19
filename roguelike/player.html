@@ -18,7 +18,7 @@ canvas{display:block;touch-action:none}
 </style>
 </head>
 <body>
-<div id="title"><b>VOID FORGER</b><span>the player 🦍🔥 · drag to spin · scroll to zoom</span></div>
+<div id="title"><b>VOID FORGER</b><span>the player 🦍🔥 in the black-fog forest 🌲🌫️ · drag to spin · scroll to zoom</span></div>
 <div id="toast"></div>
 <div id="ui">
   <button id="bIdle" class="on">😌 Idle</button>
@@ -53,45 +53,241 @@ controls.minDistance = 1.0; controls.maxDistance = 7;
 controls.maxPolarAngle = Math.PI * 0.62;
 controls.enablePan = false;
 
-// ---------- lights ----------
-scene.add(new THREE.HemisphereLight(0xbfb4ff, 0x20103a, 1.25));
-const key = new THREE.DirectionalLight(0xfff1dd, 2.2);
-key.position.set(2.5, 4, 3); key.castShadow = true;
+// ---------- TreeKit (model kit) ----------
+// TreeKit: finished low-poly trees for Three.js. Safe on r128 and newer (no CapsuleGeometry, no newer-only APIs).
+// Every tree is ONE merged BufferGeometry with vertex colors and flat (per-face) normals, so it can be
+// instanced (hundreds of trees = one draw call) and needs no textures.
+//   const mesh = TreeKit.mesh('oak', {seed: 3});                  // a single tree, y=0 at the roots
+//   const {meshes, slots} = TreeKit.scatter('pine', placements);  // placements: [{x,y,z,s,ry}] -> instanced forest
+// Cost: pine/snowpine ~200 triangles, oak/birch/palm ~700 at the default detail. Pass {detail: 0} (to mesh() or scatter())
+// for roughly 60% fewer triangles on the round-canopy trees: use it on phones or for very large forests.
+// TreeKit.info[type] gives the envelope (height, canopy base height, canopy radius, trunk radius) at scale 1,
+// for collision, camera fading, spawning, and so on.
+const TreeKit = (() => {
+  const C = h => new THREE.Color(h);
+  const clamp = (v, a, b) => Math.min(b, Math.max(a, v));
+  function rng(seed) { let s = (Math.floor((seed || 1) * 7919) + 1013904223) >>> 0; return () => { s = (Math.imul(s, 1664525) + 1013904223) >>> 0; return s / 4294967296; }; }
+  // same input coordinate -> same offset, so jittered vertices that share a corner never crack apart
+  const hash3 = (x, y, z, k) => { const v = Math.sin(x * 12.9898 + y * 78.233 + z * 37.719 + k * 19.19) * 43758.5453; return v - Math.floor(v) - .5; };
+  const prep = g => g.index ? g.toNonIndexed() : g;
+  function jitter(g, amt, k) { const p = g.attributes.position; for (let i = 0; i < p.count; i++) { const x = p.getX(i), y = p.getY(i), z = p.getZ(i); p.setXYZ(i, x + hash3(x, y, z, k) * amt, y + hash3(x, y, z, k + 1) * amt, z + hash3(x, y, z, k + 2) * amt); } return g; }
+  function put(g, { pos = [0, 0, 0], rot = [0, 0, 0], scl = [1, 1, 1], quat = null } = {}) {
+    const q = quat || new THREE.Quaternion().setFromEuler(new THREE.Euler(rot[0], rot[1], rot[2]));
+    g.applyMatrix4(new THREE.Matrix4().compose(new THREE.Vector3(pos[0], pos[1], pos[2]), q, new THREE.Vector3(scl[0], scl[1], scl[2]))); return g;
+  }
+  const along = (from, to) => new THREE.Quaternion().setFromUnitVectors(from, to.clone().normalize());
+  const UP = new THREE.Vector3(0, 1, 0), FWD = new THREE.Vector3(0, 0, 1);
+  function paint(g, fn) { const p = g.attributes.position, col = new Float32Array(p.count * 3), c = new THREE.Color(); for (let i = 0; i < p.count; i++) { fn(c, p.getX(i), p.getY(i), p.getZ(i)); col[i * 3] = c.r; col[i * 3 + 1] = c.g; col[i * 3 + 2] = c.b; } g.setAttribute('color', new THREE.BufferAttribute(col, 3)); return g; }
+  function merge(list) {
+    let n = 0; list.forEach(g => n += g.attributes.position.count);
+    const pos = new Float32Array(n * 3), col = new Float32Array(n * 3); let o = 0;
+    for (const g of list) { pos.set(g.attributes.position.array, o * 3); col.set(g.attributes.color.array, o * 3); o += g.attributes.position.count; }
+    const out = new THREE.BufferGeometry(); out.setAttribute('position', new THREE.BufferAttribute(pos, 3)); out.setAttribute('color', new THREE.BufferAttribute(col, 3));
+    out.computeVertexNormals(); return out; // not indexed => every face gets its own normal => crisp faceted look
+  }
+  // bark: tapered, slightly bent trunk with darker roots and lighter upper trunk
+  function trunk(r, rTop, rBot, h, light, dark, k) {
+    const g = prep(new THREE.CylinderGeometry(rTop, rBot, h, 7, 3)); jitter(g, rBot * .12, k); put(g, { pos: [0, h / 2, 0], rot: [0, r() * 6, 0] });
+    return paint(g, (c, x, y) => c.copy(light).lerp(dark, clamp(1 - y / (h * .7), 0, 1)));
+  }
+  function flare(r, rad, k) { // root flare so the trunk does not look like a stick stuck in the ground
+    const g = prep(new THREE.ConeGeometry(rad, .9, 7)); jitter(g, rad * .1, k); put(g, { pos: [0, .45, 0], rot: [0, r() * 6, 0] });
+    return paint(g, c => c.set(0x3f2a18));
+  }
+  function branch(from, to, r0, r1, col) { // a stick from point to point
+    const d = to.clone().sub(from), len = d.length(), g = prep(new THREE.CylinderGeometry(r1, r0, len, 5));
+    put(g, { pos: [(from.x + to.x) / 2, (from.y + to.y) / 2, (from.z + to.z) / 2], quat: along(UP, d) }); return paint(g, c => c.copy(col));
+  }
+
+  // ---------------- pine ----------------
+  function pine(o) {
+    const r = rng(o.seed), parts = [], bark = C(0x7a4f2c), barkD = C(0x3b2716);
+    parts.push(trunk(r, .32, .62, 4.6, bark, barkD, 1), flare(r, .95, 2));
+    const N = 5;
+    for (let i = 0; i < N; i++) {
+      const by = 3.5 + i * 1.25, h = 4.2 - i * .55, rad = 2.6 - i * .5 + (r() - .5) * .15;
+      const g = prep(new THREE.ConeGeometry(rad, h, 8, 1));
+      const pa = g.attributes.position;
+      for (let v = 0; v < pa.count; v++) { // jagged drooping skirt: every other base vertex hangs lower and flares out
+        const x = pa.getX(v), y = pa.getY(v), z = pa.getZ(v);
+        if (y < -h / 2 + 1e-3 && Math.hypot(x, z) > .01) { const k = Math.round(Math.atan2(z, x) / (Math.PI / 4)); if (k & 1) pa.setXYZ(v, x * 1.12, y - .32, z * 1.12); }
+      }
+      jitter(g, .22, 10 + i); put(g, { pos: [0, by + h / 2, 0], rot: [0, r() * 6, 0] });
+      const base = C(0x1d5a2b).lerp(C(0x2f8a3e), i / (N - 1)).offsetHSL((r() - .5) * .03, 0, 0), dk = base.clone().multiplyScalar(.74), lt = base.clone().multiplyScalar(1.35);
+      parts.push(paint(g, (c, x, y) => c.copy(dk).lerp(lt, clamp((y - by) / h, 0, 1))));
+    }
+    return parts;
+  }
+  function snowpine(o) { // pine whose upward-facing surfaces are snow
+    const parts = pine(o), out = [];
+    for (const g of parts) { g.computeVertexNormals(); const n = g.attributes.normal, p = g.attributes.position, col = g.attributes.color, c = new THREE.Color();
+      for (let i = 0; i < p.count; i++) { if (p.getY(i) > 3.4 && n.getY(i) > .1) { c.setRGB(col.getX(i), col.getY(i), col.getZ(i)).lerp(C(0xf4f8fc), clamp((n.getY(i) + .05) * 3, 0, 1));col.setXYZ(i, c.r, c.g, c.b); } }
+      out.push(g); }
+    return out;
+  }
+  // ---------------- oak (round canopy of overlapping blobs) ----------------
+  function oak(o) {
+    const r = rng(o.seed), parts = [], bark = C(0x7b5532), barkD = C(0x3e2a18), leaf = C(0x3f9a3f);
+    parts.push(trunk(r, .4, .7, 4.8, bark, barkD, 1), flare(r, 1.05, 2));
+    for (let i = 0; i < 3; i++) { const a = r() * 6.28 + i * 2.1, from = new THREE.Vector3(0, 3.6 + i * .3, 0), to = new THREE.Vector3(Math.cos(a) * 1.7, 5.4 + r() * .8, Math.sin(a) * 1.7); parts.push(branch(from, to, .24, .12, bark)); }
+    const blobs = [[0, 7.6, 0, 2.2]];
+    for (let i = 0; i < 7; i++) { const a = i / 7 * 6.28 + r() * .6, s = 1.5 + r() * 1.1; blobs.push([Math.cos(a) * s, 5.9 + r() * 1.7, Math.sin(a) * s, 1.4 + r() * .8]); }
+    for (const [x, y, z, rad] of blobs) {
+      const g = prep(new THREE.IcosahedronGeometry(rad, o.detail === 0 ? 0 : 1)); jitter(g, rad * .3, 20); put(g, { pos: [x, y, z], rot: [r() * 3, r() * 3, 0], scl: [1, .85, 1] });
+      const base = leaf.clone().offsetHSL((r() - .5) * .05, (r() - .5) * .08, (r() - .5) * .06), dk = base.clone().multiplyScalar(.68), lt = base.clone().multiplyScalar(1.3);
+      parts.push(paint(g, (c, px, py) => c.copy(dk).lerp(lt, clamp((py - 4.5) / 5.2, 0, 1))));
+    }
+    return parts;
+  }
+  // ---------------- birch (white bark with dark marks, airy yellow-green leaves) ----------------
+  function birch(o) {
+    const r = rng(o.seed), parts = [], g0 = prep(new THREE.CylinderGeometry(.22, .36, 6.6, 6, 3)); jitter(g0, .05, 1); put(g0, { pos: [0, 3.3, 0], rot: [0, r() * 6, 0] });
+    parts.push(paint(g0, (c, x, y) => c.set(0xece8dc).lerp(C(0xb5ae9c), clamp(1 - y / 2.5, 0, 1) * .6)));
+    for (let i = 0; i < 9; i++) { const y = .6 + r() * 5.4, a = r() * 6.28, rd = .3 - y * .01, m = prep(new THREE.BoxGeometry(.26 + r() * .2, .1 + r() * .08, .06)); put(m, { pos: [Math.cos(a) * rd, y, Math.sin(a) * rd], rot: [0, -a + 1.57, 0] }); parts.push(paint(m, c => c.set(0x2a2622))); }
+    parts.push(branch(new THREE.Vector3(0, 5, 0), new THREE.Vector3(1.2, 6.4, .3), .12, .06, C(0xd8d3c4)), branch(new THREE.Vector3(0, 4.4, 0), new THREE.Vector3(-1.1, 5.9, -.4), .1, .05, C(0xd8d3c4)));
+    const base = C(0x7fae3f);
+    for (let i = 0; i < 6; i++) { const a = i / 6 * 6.28 + r(), s = r() * 1.3, rad = 1 + r() * .6, x = Math.cos(a) * s, y = 6.4 + r() * 2, z = Math.sin(a) * s;
+      const g = prep(new THREE.IcosahedronGeometry(rad, o.detail === 0 ? 0 : 1)); jitter(g, rad * .3, 30); put(g, { pos: [x, y, z], rot: [r() * 3, r() * 3, 0], scl: [1, .8, 1] });
+      const b = base.clone().offsetHSL((r() - .5) * .05, 0, (r() - .5) * .08); parts.push(paint(g, (c, px, py) => c.copy(b).multiplyScalar(.8).lerp(b.clone().multiplyScalar(1.15), clamp((py - 5.4) / 3.5, 0, 1)))); }
+    return parts;
+  }
+  // ---------------- palm (bent trunk, drooping fronds, coconuts) ----------------
+  function palm(o) {
+    const r = rng(o.seed), parts = [], phi = r() * 6.28, lean = .12 + r() * .16, p =new THREE.Vector3(0, 0, 0), seg = 8, len = .95;
+    for (let i = 0; i < seg; i++) {
+      const a = lean * (i / (seg - 1)) * 1.3, d = new THREE.Vector3(Math.sin(a) * Math.cos(phi), Math.cos(a), Math.sin(a) * Math.sin(phi)), rb = .4 - i * .03, rt = .4 - (i + 1) * .03;
+      const g = prep(new THREE.CylinderGeometry(rt, rb, len, 7)); put(g, { pos: [p.x + d.x * len / 2, p.y + d.y * len / 2, p.z + d.z * len / 2], quat: along(UP, d) });
+      parts.push(paint(g, c => c.set(i % 2 ? 0x8a6a45 : 0x7a5a38))); p.addScaledVector(d, len);
+    }
+    for (let k = 0; k < 10; k++) { // fronds: chained leaf plates that curve downward
+      const yaw = k / 10 * 6.28 + r() * .3, fp = p.clone(); let pitch = .6 + r() * .25;
+      for (let j = 0; j < 4; j++) {
+        const d = new THREE.Vector3(Math.cos(pitch) * Math.cos(yaw), Math.sin(pitch), Math.cos(pitch) * Math.sin(yaw)), l = 1.5 - j * .12;
+        const g = prep(new THREE.BoxGeometry(1.05 - j * .2, .05, l)); put(g, { pos: [fp.x + d.x * l / 2, fp.y + d.y * l / 2, fp.z + d.z * l / 2], quat: along(FWD, d) });
+        const gc = C(0x2f8f3a).lerp(C(0x7fc24a), j / 3); parts.push(paint(g, c => c.copy(gc))); fp.addScaledVector(d, l); pitch -= .42 + r() * .1;
+      }
+    }
+    for (let i = 0; i < 3; i++) { const a = i * 2.1, g = prep(new THREE.IcosahedronGeometry(.24, 0)); put(g, { pos: [p.x + Math.cos(a) * .3, p.y - .25, p.z + Math.sin(a) * .3] }); parts.push(paint(g, c => c.set(0x5a3b1f))); }
+    return parts;
+  }
+  // ---------------- dead tree ----------------
+  function dead(o) {
+    const r = rng(o.seed), parts = [], bark = C(0x6f655a), barkD = C(0x3a342d);
+    parts.push(trunk(r, .26, .55, 5.6, bark, barkD, 1), flare(r, .9, 2));
+    for (let i = 0; i < 6; i++) {
+      const a = r() * 6.28 + i, y = 2.4 + i * .5, from = new THREE.Vector3(0, y, 0), to = new THREE.Vector3(Math.cos(a) * (1.4 + r()), y + .9 + r() * 1.1, Math.sin(a) * (1.4 + r()));
+      parts.push(branch(from, to, .2, .08, bark));
+      const mid = from.clone().lerp(to, .6), tip = to.clone().add(new THREE.Vector3(Math.cos(a + .8) * .8, .7 + r() * .5, Math.sin(a + .8) * .8)); parts.push(branch(mid, tip, .1, .04, barkD));
+    }
+    return parts;
+  }
+
+  const builders = { pine, snowpine, oak, birch, palm, dead };
+  const info = { // envelope at scale 1: height, canopy base height, canopy radius (at its widest), trunk radius
+    pine: { height: 10.5, canopyBase: 3.5, canopyR: 2.6, trunkR: .6 }, snowpine: { height: 10.5, canopyBase: 3.5, canopyR: 2.8, trunkR: .6 },
+    oak: { height: 9.8, canopyBase: 4.6, canopyR: 3.6, trunkR: .7 }, birch: { height: 8.8, canopyBase: 5.4, canopyR: 2.4, trunkR: .36 },
+    palm: { height: 8.5, canopyBase: 7.2, canopyR: 3.6, trunkR: .34 }, dead: { height: 6.8, canopyBase: 2.4, canopyR: 2.4, trunkR: .55 },
+  };
+  const geometry = (type, o) => { if (!builders[type]) throw new Error('TreeKit: unknown type ' + type + ' (use ' + Object.keys(builders).join(', ') + ')'); return merge(builders[type](o || {})); };
+  const material = () => new THREE.MeshLambertMaterial({ vertexColors: true });
+  function mesh(type, o) { const m = new THREE.Mesh(geometry(type, o), material()); m.castShadow = true; m.receiveShadow = true; return m; }
+  // forest: placements [{x,y,z,s,ry}] -> InstancedMesh per variant (variants stop the forest looking cloned).
+  // slots[k] = {mesh, index} tells you which instance placement k became (handy for per-tree effects like fading).
+  function scatter(type, placements, o) {
+    o = o || {}; const variants = o.variants || 4, mat = o.material || material(), groups = [], slots = new Array(placements.length), meshes = [];
+    for (let v = 0; v < variants; v++) groups.push([]);
+    placements.forEach((pl, k) => groups[k % variants].push(k));
+    const m4 = new THREE.Matrix4(), q = new THREE.Quaternion(), e = new THREE.Euler();
+    groups.forEach((ids, v) => {
+      if (!ids.length) return; const im = new THREE.InstancedMesh(geometry(type, { seed: v + 1, detail: o.detail }), mat, ids.length); im.castShadow = im.receiveShadow = true;
+      ids.forEach((k, idx) => { const pl = placements[k], s = pl.s || 1; q.setFromEuler(e.set(0, pl.ry || 0, 0)); m4.compose(new THREE.Vector3(pl.x, pl.y || 0, pl.z), q, new THREE.Vector3(s, s, s)); im.setMatrixAt(idx, m4); slots[k] = { mesh: im, index: idx }; });
+      meshes.push(im);
+    });
+    return { meshes, slots };
+  }
+  return { types: Object.keys(builders), info, geometry, material, mesh, scatter };
+})();
+// ---------- lights: dim moonlight in a dark forest ----------
+scene.add(new THREE.HemisphereLight(0x8a9ab8, 0x1a140e, 1.2));
+const key = new THREE.DirectionalLight(0xb8c8ff, 2.6);
+key.position.set(2.5, 5, 2.5); key.castShadow = true;
 key.shadow.mapSize.set(2048, 2048);
-Object.assign(key.shadow.camera, { left: -1.5, right: 1.5, top: 2, bottom: -0.5, near: 0.5, far: 12 });
+Object.assign(key.shadow.camera, { left: -3, right: 3, top: 3, bottom: -1, near: 0.5, far: 14 });
 key.shadow.bias = -0.0004; key.shadow.normalBias = 0.02;
 scene.add(key);
-const rim = new THREE.DirectionalLight(0x3bf0ff, 1.6); rim.position.set(-3, 2.5, -3); scene.add(rim);
-const rim2 = new THREE.DirectionalLight(0xff4fd8, 0.8); rim2.position.set(3, 1.5, -2.5); scene.add(rim2);
+const rim = new THREE.DirectionalLight(0x3bf0ff, 1.2); rim.position.set(-3, 2.5, -3); scene.add(rim);
+const rim2 = new THREE.DirectionalLight(0x6a4dff, 0.5); rim2.position.set(3, 1.5, -2.5); scene.add(rim2);
 
-// ---------- the void ----------
-{
-  const n = 1800, p = new Float32Array(n * 3);
-  for (let i = 0; i < n; i++) { const v = new THREE.Vector3().randomDirection().multiplyScalar(60 + Math.random() * 80); p.set([v.x, v.y, v.z], i * 3); }
-  const g = new THREE.BufferGeometry(); g.setAttribute('position', new THREE.BufferAttribute(p, 3));
-  scene.add(new THREE.Points(g, new THREE.PointsMaterial({ color: 0xffffff, size: 0.3 })));
+// ---------- the forest + black fog ----------
+scene.background = new THREE.Color(0x000000);
+scene.fog = new THREE.FogExp2(0x000000, 0.17);
+// forest floor: dark dirt with mossy patches
+function floorTex() {
+  const c = document.createElement('canvas'); c.width = c.height = 512; const x = c.getContext('2d');
+  x.fillStyle = '#1c1711'; x.fillRect(0, 0, 512, 512);
+  for (let i = 0; i < 260; i++) { const r = 8 + Math.random() * 40; x.fillStyle = `rgba(${30 + Math.random() * 25 | 0},${45 + Math.random() * 35 | 0},${18 + Math.random() * 15 | 0},.35)`; x.beginPath(); x.arc(Math.random() * 512, Math.random() * 512, r, 0, 7); x.fill(); }
+  for (let i = 0; i < 900; i++) { x.fillStyle = `rgba(${60 + Math.random() * 40 | 0},${45 + Math.random() * 30 | 0},${25},.5)`; x.fillRect(Math.random() * 512, Math.random() * 512, 3, 1.5); } // twigs/leaves
+  const t = new THREE.CanvasTexture(c); t.wrapS = t.wrapT = THREE.RepeatWrapping; t.repeat.set(10, 10); t.colorSpace = THREE.SRGBColorSpace; return t;
 }
-// glowing starter tile he stands on
-function tileTex() {
-  const c = document.createElement('canvas'); c.width = c.height = 256; const x = c.getContext('2d');
-  x.fillStyle = '#1a1d55'; x.fillRect(0, 0, 256, 256);
-  x.strokeStyle = '#3bf0ff'; x.lineWidth = 10; x.shadowColor = '#3bf0ff'; x.shadowBlur = 24; x.strokeRect(14, 14, 228, 228);
-  x.lineWidth = 3; x.globalAlpha = .5; x.strokeRect(46, 46, 164, 164);
-  const t = new THREE.CanvasTexture(c); t.colorSpace = THREE.SRGBColorSpace; return t;
+const ground = new THREE.Mesh(new THREE.CircleGeometry(40, 64), new THREE.MeshStandardMaterial({ map: floorTex(), roughness: 1 }));
+ground.rotation.x = -Math.PI / 2; ground.receiveShadow = true; scene.add(ground);
+const rnd = (a, b) => a + Math.random() * (b - a);
+// trees (TreeKit): dark pines with a few dead trees, darker tint for a spooky mood
+const treeMat = TreeKit.material(); treeMat.color.set(0x4a5848);
+const placements = { pine: [], dead: [] };
+for (let i = 0; i < 90; i++) {
+  const a = Math.random() * Math.PI * 2, r = 2.6 + Math.pow(Math.random(), 0.8) * 24;
+  const p = { x: Math.cos(a) * r, y: -0.1, z: Math.sin(a) * r, s: rnd(0.55, 1.15), ry: Math.random() * 6.3 };
+  (Math.random() < 0.22 ? placements.dead : placements.pine).push(p);
 }
-const tile = new THREE.Mesh(new THREE.BoxGeometry(1.4, 0.14, 1.4), [
-  new THREE.MeshStandardMaterial({ color: 0x232870, roughness: .6 }), new THREE.MeshStandardMaterial({ color: 0x232870, roughness: .6 }),
-  new THREE.MeshStandardMaterial({ map: tileTex(), emissive: 0x3bf0ff, emissiveIntensity: .25, emissiveMap: tileTex(), roughness: .5 }),
-  new THREE.MeshStandardMaterial({ color: 0x232870 }), new THREE.MeshStandardMaterial({ color: 0x232870, roughness: .6 }), new THREE.MeshStandardMaterial({ color: 0x232870, roughness: .6 })]);
-tile.position.y = -0.07; tile.receiveShadow = true; scene.add(tile);
-// floating crystal shards nearby
+// a couple of close trees right behind him so it frames the shot
+placements.pine.push({ x: -1.9, y: -0.1, z: -1.6, s: 0.8, ry: 1 }, { x: 2.3, y: -0.1, z: -2.2, s: 0.95, ry: 2 });
+placements.dead.push({ x: -2.4, y: -0.1, z: 0.6, s: 0.5, ry: 0.5 });
+for (const k in placements) TreeKit.scatter(k, placements[k], { variants: 4 }).meshes.forEach(m => { m.material = treeMat; m.frustumCulled = false; scene.add(m); });
+// rocks, roots, mushrooms
+const rockM = new THREE.MeshStandardMaterial({ color: 0x3a3a40, roughness: .95, flatShading: true });
+for (let i = 0; i < 40; i++) {
+  const a = Math.random() * 6.3, r = 1.2 + Math.random() * 12, s = rnd(0.06, 0.35);
+  const g = new THREE.DodecahedronGeometry(s, 0); const m = new THREE.Mesh(g, rockM);
+  m.position.set(Math.cos(a) * r, s * 0.3, Math.sin(a) * r); m.rotation.set(Math.random() * 3, Math.random() * 3, 0); m.scale.y = 0.6;
+  m.castShadow = m.receiveShadow = true; scene.add(m);
+}
+const mushStem = new THREE.MeshStandardMaterial({ color: 0xd8d0c0, roughness: .8 });
+const mushCap = new THREE.MeshStandardMaterial({ color: 0x2ad8c8, emissive: 0x18b0a8, emissiveIntensity: 1.3, roughness: .5 });
+const mushrooms = [];
+for (let i = 0; i < 22; i++) {
+  const a = Math.random() * 6.3, r = 0.9 + Math.random() * 6, g = new THREE.Group(), s = rnd(0.5, 1.3);
+  g.add(new THREE.Mesh(new THREE.CylinderGeometry(0.008, 0.012, 0.05, 6), mushStem)).position.y = 0.025;
+  const cap = new THREE.Mesh(new THREE.SphereGeometry(0.03, 10, 6, 0, 6.3, 0, 1.6), mushCap); cap.position.y = 0.05; g.add(cap);
+  g.position.set(Math.cos(a) * r, 0, Math.sin(a) * r); g.scale.setScalar(s); scene.add(g); mushrooms.push(cap);
+}
+// grass tufts
+const grassM = new THREE.MeshStandardMaterial({ color: 0x24361c, roughness: 1, side: THREE.DoubleSide });
+for (let i = 0; i < 160; i++) {
+  const a = Math.random() * 6.3, r = 0.6 + Math.random() * 9, g = new THREE.Group();
+  for (let k = 0; k < 4; k++) { const b = new THREE.Mesh(new THREE.ConeGeometry(0.012, rnd(0.08, 0.18), 3), grassM); b.position.set(rnd(-.03, .03), 0.05, rnd(-.03, .03)); b.rotation.set(rnd(-.4, .4), 0, rnd(-.4, .4)); g.add(b); }
+  g.position.set(Math.cos(a) * r, 0, Math.sin(a) * r); scene.add(g);
+}
+// drifting black fog banks (soft dark puffs low to the ground)
+function puffTex() {
+  const c = document.createElement('canvas'); c.width = c.height = 128; const x = c.getContext('2d');
+  const gr = x.createRadialGradient(64, 64, 0, 64, 64, 64); gr.addColorStop(0, 'rgba(6,6,9,.95)'); gr.addColorStop(.5, 'rgba(4,4,6,.6)'); gr.addColorStop(1, 'rgba(0,0,0,0)');
+  x.fillStyle = gr; x.fillRect(0, 0, 128, 128); const t = new THREE.CanvasTexture(c); return t;
+}
+const puffT = puffTex(), fogPuffs = [];
+for (let i = 0; i < 45; i++) {
+  const sp = new THREE.Sprite(new THREE.SpriteMaterial({ map: puffT, transparent: true, depthWrite: false, opacity: rnd(0.4, 0.8), fog: false }));
+  const a = Math.random() * 6.3, r = 2.2 + Math.random() * 9; sp.position.set(Math.cos(a) * r, rnd(0.1, 0.9), Math.sin(a) * r);
+  sp.scale.setScalar(rnd(1.5, 3.5)); sp.userData = { a, r, sp: rnd(-0.04, 0.04), y: sp.position.y };
+  scene.add(sp); fogPuffs.push(sp);
+}
+// glowing void wisps floating between the trees (the old shards)
 const shards = [];
-for (let i = 0; i < 7; i++) {
-  const s = new THREE.Mesh(new THREE.OctahedronGeometry(0.07 + Math.random() * 0.05), new THREE.MeshStandardMaterial({ color: 0x7ff6ff, emissive: 0x18a8c8, emissiveIntensity: 1.2, roughness: .2, metalness: .3 }));
-  const a = i / 7 * Math.PI * 2 + 0.4; s.userData = { a, r: 1.4 + Math.random() * 0.8, y: 0.4 + Math.random() * 1.6, sp: 0.1 + Math.random() * 0.15 };
+for (let i = 0; i < 9; i++) {
+  const s = new THREE.Mesh(new THREE.OctahedronGeometry(0.035 + Math.random() * 0.03), new THREE.MeshStandardMaterial({ color: 0x7ff6ff, emissive: 0x3bf0ff, emissiveIntensity: 2, roughness: .2, fog: false }));
+  const a = i / 9 * Math.PI * 2 + 0.4; s.userData = { a, r: 1.3 + Math.random() * 2.5, y: 0.3 + Math.random() * 1.4, sp: 0.08 + Math.random() * 0.12 };
   scene.add(s); shards.push(s);
 }
-
 // ---------- materials ----------
 const M = (color, o = {}) => new THREE.MeshStandardMaterial(Object.assign({ color, roughness: .75 }, o));
 function furTex() { // little fur strands so it isn't plastic
@@ -458,6 +654,8 @@ function frame(dt) {
   T += dt;
   animate(T, dt);
   checkSpin(dt);
+  for (const f of fogPuffs) { const u = f.userData; u.a += dt * u.sp; f.position.x = Math.cos(u.a) * u.r; f.position.z = Math.sin(u.a) * u.r; f.position.y = u.y + Math.sin(T * 0.4 + u.r) * 0.08; }
+  mushCap.emissiveIntensity = 1.1 + Math.sin(T * 1.7) * 0.35;
   for (const s of shards) { const u = s.userData; u.a += dt * u.sp; s.position.set(Math.cos(u.a) * u.r, u.y + Math.sin(T * 1.3 + u.a * 3) * 0.08, Math.sin(u.a) * u.r); s.rotation.y += dt * 1.2; s.rotation.x += dt * 0.5; }
   for (let i = parts.length - 1; i >= 0; i--) {
     const m = parts[i], u = m.userData; u.life -= dt; u.v.y -= dt * 2.5; m.position.addScaledVector(u.v, dt); m.rotation.x += dt * 8;
