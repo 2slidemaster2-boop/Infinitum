@@ -31,13 +31,15 @@ canvas{display:block;touch-action:none}
 import * as THREE from 'three';
 
 // ---------- tuning ----------
-const R = 0.05 / 3;      // dot radius (m) - 3x smaller
-const REST = 0.6;        // bounciness (calm)
-const DRAG = 1.0;        // air drag so hits settle down (still no gravity!)
-const MAXV = 4;          // speed cap (m/s)
-const THROW_MAX = 3.6;   // fastest throw
-const HIT_MAX = 1.2;     // fastest a hand slap can send a dot
-const DOTN = 6;          // how many dots
+const R = 0.05 / 6;      // dot radius (m) - tiny!
+const REST = 0.5;        // bounciness off walls (calm)
+const DRAG = 2.5;        // thick air so pushes barely move them (still no gravity!)
+const MAXV = 3;          // speed cap (m/s)
+const THROW_MAX = 1.5;   // fastest throw
+const HIT_MAX = 0.25;    // fastest a hand push can send a dot
+const DOTN = 50;         // how many dots
+const STICK = 0.022;     // dots closer than this (gap) lightly stick together
+const STICK_K = 6;       // how strong the stickiness pulls
 
 // ---------- renderer / scene ----------
 const renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true });
@@ -176,8 +178,8 @@ for (let i = 0; i < DOTN; i++) {
   const g = new THREE.Group(); scene.add(g);
   const core = new THREE.Mesh(coreGeo, new THREE.MeshBasicMaterial({ color: 0xffffff }));
   const halo = new THREE.Sprite(new THREE.SpriteMaterial({ map: GLOW, color: 0xff0000, ...ADD }));
-  halo.scale.setScalar(R * 9); g.add(core, halo);
-  dots.push({ i, g, core, halo, pos: v3(-0.25 + i * 0.1, 1.35 + (i % 2) * 0.06, -0.6), vel: v3(), col: new THREE.Color(), hue: 0, off: i / DOTN, holder: null });
+  halo.scale.setScalar(R * 12); g.add(core, halo);
+  dots.push({ i, g, core, halo, pos: v3(-0.2 + (i % 10) * 0.045, 1.2 + Math.floor(i / 10) * 0.045, -0.6 - (i % 3) * 0.03), vel: v3(), col: new THREE.Color(), hue: 0, off: i / DOTN, holder: null });
 }
 // "current dot" (the physics helpers below work on whichever dot is selected)
 let cur = dots[0], pos = cur.pos, vel = cur.vel, dotCol = cur.col, hue = 0;
@@ -252,7 +254,8 @@ function note(semi, vol, when = 0, len = 0.9) {
     o.connect(og); og.connect(g); o.start(t); o.stop(t + len + 0.05);
   });
 }
-const chime = (strength) => note(SCALE[Math.floor(hue * SCALE.length) % SCALE.length] + (golden > 0 ? 12 : 0), Math.min(0.22, 0.04 + strength * 0.06));
+let lastChime = 0;
+const chime = (strength) => { const t = performance.now(); if (t - lastChime < 45) return; lastChime = t; note(SCALE[Math.floor(hue * SCALE.length) % SCALE.length] + (golden > 0 ? 12 : 0), Math.min(0.18, 0.03 + strength * 0.06)); };
 const fanfare = () => [0, 4, 7, 12, 16, 19, 24].forEach((s, i) => note(s, 0.13, i * 0.07, 0.7));
 
 // ---------- toasts (screen + in-headset panel) ----------
@@ -387,18 +390,18 @@ function release(d, s, now) {
   d.holder = null;
   if (!s) return;
   sel(d);
-  vel.copy(s.vel).multiplyScalar(0.85);
+  vel.copy(s.vel).multiplyScalar(0.6);
   if (vel.length() > THROW_MAX) vel.setLength(THROW_MAX);
   s.cool = now + 0.3;
   const sp = vel.length();
-  if (sp > 3.4) { // 🤫
+  if (sp > 1.45) { // 🤫
     burst(pos, 70, 2, true); fanfare(); toast('⚡ WARP SPEED! ⚡');
   } else if (sp > 0.6) burst(pos, 6, 0.5, false);
 }
 function tryGrab(now) {
   for (const s of Object.values(states)) {
     if (!s.present || !s.active || now < s.cool || s.kind === 'pc' || holding(s.key)) continue;
-    const range = s.kind === 'ctrl' ? 0.08 : (s.fist ? 0.08 : 0.055);
+    const range = s.kind === 'ctrl' ? 0.06 : (s.fist ? 0.06 : 0.04);
     let best = null, bd = range;
     for (const d of dots) { if (d.holder) continue; const dd = s.point.distanceTo(d.pos); if (dd < bd) { bd = dd; best = d; } }
     if (best) {
@@ -415,27 +418,35 @@ function swat(point, rad, hvel) {
   _d.divideScalar(l); pos.copy(point).addScaledVector(_d, min);
   _rel.subVectors(vel, hvel); const vn = _rel.dot(_d);
   if (vn < 0) {
-    vel.addScaledVector(_d, -1.3 * vn);
+    vel.addScaledVector(_d, -vn);
     if (vel.length() > HIT_MAX) vel.setLength(HIT_MAX);
     if (-vn > 0.3) { chime(Math.min(-vn, 1.5)); ripple(_t.copy(pos).addScaledVector(_d, -R), _d, dotCol); }
   }
 }
 // dots bump into each other
-function dotsCollide() {
+function dotsCollide(dt) {
+  const stickDamp = 1 - Math.exp(-4 * dt);
   for (let i = 0; i < DOTN; i++) for (let j = i + 1; j < DOTN; j++) {
     const a = dots[i], b = dots[j];
-    _d.subVectors(b.pos, a.pos); const l = _d.length();
-    if (l >= 2 * R || l < 1e-6) continue;
-    _d.divideScalar(l); const push = (2 * R - l) / 2;
-    if (!a.holder) a.pos.addScaledVector(_d, -push);
-    if (!b.holder) b.pos.addScaledVector(_d, push);
-    const vn = _rel.subVectors(b.vel, a.vel).dot(_d);
-    if (vn < 0) {
-      const k = -(1 + REST) * vn / 2;
-      if (!a.holder) a.vel.addScaledVector(_d, -k);
-      if (!b.holder) b.vel.addScaledVector(_d, k);
-      if (-vn > 0.25) { sel(a); chime(-vn); }
+    const dx = b.pos.x - a.pos.x, dy = b.pos.y - a.pos.y, dz = b.pos.z - a.pos.z;
+    const reach = 2 * R + STICK;
+    if (dx > reach || dx < -reach || dy > reach || dy < -reach || dz > reach || dz < -reach) continue;
+    _d.set(dx, dy, dz); const l = _d.length();
+    if (l >= reach || l < 1e-6) continue;
+    _d.divideScalar(l);
+    const fa = a.holder ? 0 : 1, fb = b.holder ? 0 : 1, fs = fa + fb; if (!fs) continue;
+    if (l < 2 * R) { // touching: push apart, no bounce (sticky!)
+      const push = (2 * R - l) / fs;
+      a.pos.addScaledVector(_d, -push * fa); b.pos.addScaledVector(_d, push * fb);
+      const vn = _rel.subVectors(b.vel, a.vel).dot(_d);
+      if (vn < 0) { const k = -vn / fs; a.vel.addScaledVector(_d, -k * fa); b.vel.addScaledVector(_d, k * fb); }
+    } else { // close: a gentle pull together
+      const f = STICK_K * (l - 2 * R) * dt / fs;
+      a.vel.addScaledVector(_d, f * fa); b.vel.addScaledVector(_d, -f * fb);
     }
+    // stuck neighbours slowly match speeds, so clumps drift as one
+    _rel.subVectors(b.vel, a.vel).multiplyScalar(stickDamp * 0.5 / fs);
+    a.vel.addScaledVector(_rel, fa); b.vel.addScaledVector(_rel, -fb);
   }
 }
 
@@ -560,10 +571,10 @@ function recall() {
   // all dots line up in a little arc in front of you
   _rt.set(1, 0, 0).applyQuaternion(headQuat); _rt.y = 0; _rt.normalize();
   for (const d of dots) {
-    sel(d); burst(pos, 6, 0.6, true);
-    pos.copy(headPos).addScaledVector(headFwd, 0.45).addScaledVector(_rt, (d.i - (DOTN - 1) / 2) * 0.07);
-    pos.y = Math.max(R, pos.y - 0.15 + (d.i % 2) * 0.04);
-    vel.set(0, 0, 0); d.holder = null; burst(pos, 6, 0.5, true);
+    sel(d);
+    pos.copy(headPos).addScaledVector(headFwd, 0.45).addScaledVector(_rt, ((d.i % 10) - 4.5) * 0.03);
+    pos.y = Math.max(R, pos.y - 0.25 + Math.floor(d.i / 10) * 0.03);
+    vel.set(0, 0, 0); d.holder = null; if (d.i % 5 === 0) burst(pos, 4, 0.5, true);
   }
   note(12, 0.1); note(19, 0.1, 0.08);
 }
@@ -693,14 +704,14 @@ function loop(time, frame) {
     const c = v3(headPos.x, headPos.y - 0.1, headPos.z).addScaledVector(headFwd, 0.9);
     const right3 = v3(1, 0, 0).applyQuaternion(headQuat);
     for (const d of dots) {
-      const t = (7 - infinityT) * 1.6 + d.i * 0.35, den = 1 + Math.sin(t) ** 2;
+      const t = (7 - infinityT) * 1.6 + d.i * 0.125, den = 1 + Math.sin(t) ** 2;
       _a.copy(c).addScaledVector(right3, sc * Math.cos(t) / den).add(_b.set(0, sc * Math.sin(t) * Math.cos(t) / den, 0));
       d.vel.subVectors(_a, d.pos).divideScalar(Math.max(dt, 1e-3)).clampLength(0, MAXV); d.pos.copy(_a); d.holder = null;
       if (infinityT <= 0) d.vel.set(0, 0, 0);
     }
   } else {
     for (const d of dots) if (!d.holder) { sel(d); step(dt); }
-    dotsCollide();
+    dotsCollide(dt);
   }
 
   // golden & disco timers
