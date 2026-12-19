@@ -1,0 +1,870 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
+<title>Void Forger 🦍 VR</title>
+<style>
+html,body{margin:0;height:100%;overflow:hidden;background:#000;font-family:system-ui,-apple-system,"Segoe UI",sans-serif;color:#fff}
+canvas{display:block;touch-action:none}
+#title{position:fixed;top:12px;left:0;right:0;text-align:center;pointer-events:none;font-size:30px;font-weight:900;letter-spacing:6px;background:linear-gradient(90deg,#3bf0ff,#9b5cff,#ff5a3b);-webkit-background-clip:text;background-clip:text;color:transparent}
+#ui{position:fixed;left:0;right:0;bottom:16px;display:flex;flex-direction:column;align-items:center;gap:8px;pointer-events:none}
+#enter{pointer-events:auto;font-size:20px;font-weight:800;padding:14px 28px;border:none;border-radius:999px;color:#fff;cursor:pointer;background:linear-gradient(90deg,#1aa8c8,#6a2cd0,#c8301a);box-shadow:0 6px 30px #3bf0ff55}
+#enter:disabled{background:#222;font-size:14px;cursor:default;box-shadow:none}
+#hint{font-size:13px;opacity:.8;text-align:center;max-width:94vw;line-height:1.5;text-shadow:0 1px 4px #000}
+#toast{position:fixed;top:60px;left:50%;transform:translateX(-50%);background:#0a0618dd;padding:10px 18px;border-radius:14px;font-size:17px;opacity:0;transition:opacity .3s;pointer-events:none;text-align:center;max-width:90vw}
+</style>
+</head>
+<body>
+<div id="title">VOID FORGER</div>
+<div id="toast"></div>
+<div id="ui">
+  <button id="enter" disabled>Checking for VR…</button>
+  <div id="hint">🥽 VR: headbutt the glowing buttons to grow arms, then push the ground to run and grab trees to climb (gtag style) · right stick = turn<br>
+  🖥️ PC: WASD walk · drag mouse to look · walk into a button to headbutt it · Space jump · F pound your chest</div>
+</div>
+<script type="importmap">{"imports":{"three":"https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js"}}</script>
+<script type="module">
+import * as THREE from 'three';
+// ---------- TreeKit (model kit) ----------
+// TreeKit: finished low-poly trees for Three.js. Safe on r128 and newer (no CapsuleGeometry, no newer-only APIs).
+// Every tree is ONE merged BufferGeometry with vertex colors and flat (per-face) normals, so it can be
+// instanced (hundreds of trees = one draw call) and needs no textures.
+//   const mesh = TreeKit.mesh('oak', {seed: 3});                  // a single tree, y=0 at the roots
+//   const {meshes, slots} = TreeKit.scatter('pine', placements);  // placements: [{x,y,z,s,ry}] -> instanced forest
+// Cost: pine/snowpine ~200 triangles, oak/birch/palm ~700 at the default detail. Pass {detail: 0} (to mesh() or scatter())
+// for roughly 60% fewer triangles on the round-canopy trees: use it on phones or for very large forests.
+// TreeKit.info[type] gives the envelope (height, canopy base height, canopy radius, trunk radius) at scale 1,
+// for collision, camera fading, spawning, and so on.
+const TreeKit = (() => {
+  const C = h => new THREE.Color(h);
+  const clamp = (v, a, b) => Math.min(b, Math.max(a, v));
+  function rng(seed) { let s = (Math.floor((seed || 1) * 7919) + 1013904223) >>> 0; return () => { s = (Math.imul(s, 1664525) + 1013904223) >>> 0; return s / 4294967296; }; }
+  // same input coordinate -> same offset, so jittered vertices that share a corner never crack apart
+  const hash3 = (x, y, z, k) => { const v = Math.sin(x * 12.9898 + y * 78.233 + z * 37.719 + k * 19.19) * 43758.5453; return v - Math.floor(v) - .5; };
+  const prep = g => g.index ? g.toNonIndexed() : g;
+  function jitter(g, amt, k) { const p = g.attributes.position; for (let i = 0; i < p.count; i++) { const x = p.getX(i), y = p.getY(i), z = p.getZ(i); p.setXYZ(i, x + hash3(x, y, z, k) * amt, y + hash3(x, y, z, k + 1) * amt, z + hash3(x, y, z, k + 2) * amt); } return g; }
+  function put(g, { pos = [0, 0, 0], rot = [0, 0, 0], scl = [1, 1, 1], quat = null } = {}) {
+    const q = quat || new THREE.Quaternion().setFromEuler(new THREE.Euler(rot[0], rot[1], rot[2]));
+    g.applyMatrix4(new THREE.Matrix4().compose(new THREE.Vector3(pos[0], pos[1], pos[2]), q, new THREE.Vector3(scl[0], scl[1], scl[2]))); return g;
+  }
+  const along = (from, to) => new THREE.Quaternion().setFromUnitVectors(from, to.clone().normalize());
+  const UP = new THREE.Vector3(0, 1, 0), FWD = new THREE.Vector3(0, 0, 1);
+  function paint(g, fn) { const p = g.attributes.position, col = new Float32Array(p.count * 3), c = new THREE.Color(); for (let i = 0; i < p.count; i++) { fn(c, p.getX(i), p.getY(i), p.getZ(i)); col[i * 3] = c.r; col[i * 3 + 1] = c.g; col[i * 3 + 2] = c.b; } g.setAttribute('color', new THREE.BufferAttribute(col, 3)); return g; }
+  function merge(list) {
+    let n = 0; list.forEach(g => n += g.attributes.position.count);
+    const pos = new Float32Array(n * 3), col = new Float32Array(n * 3); let o = 0;
+    for (const g of list) { pos.set(g.attributes.position.array, o * 3); col.set(g.attributes.color.array, o * 3); o += g.attributes.position.count; }
+    const out = new THREE.BufferGeometry(); out.setAttribute('position', new THREE.BufferAttribute(pos, 3)); out.setAttribute('color', new THREE.BufferAttribute(col, 3));
+    out.computeVertexNormals(); return out; // not indexed => every face gets its own normal => crisp faceted look
+  }
+  // bark: tapered, slightly bent trunk with darker roots and lighter upper trunk
+  function trunk(r, rTop, rBot, h, light, dark, k) {
+    const g = prep(new THREE.CylinderGeometry(rTop, rBot, h, 7, 3)); jitter(g, rBot * .12, k); put(g, { pos: [0, h / 2, 0], rot: [0, r() * 6, 0] });
+    return paint(g, (c, x, y) => c.copy(light).lerp(dark, clamp(1 - y / (h * .7), 0, 1)));
+  }
+  function flare(r, rad, k) { // root flare so the trunk does not look like a stick stuck in the ground
+    const g = prep(new THREE.ConeGeometry(rad, .9, 7)); jitter(g, rad * .1, k); put(g, { pos: [0, .45, 0], rot: [0, r() * 6, 0] });
+    return paint(g, c => c.set(0x3f2a18));
+  }
+  function branch(from, to, r0, r1, col) { // a stick from point to point
+    const d = to.clone().sub(from), len = d.length(), g = prep(new THREE.CylinderGeometry(r1, r0, len, 5));
+    put(g, { pos: [(from.x + to.x) / 2, (from.y + to.y) / 2, (from.z + to.z) / 2], quat: along(UP, d) }); return paint(g, c => c.copy(col));
+  }
+
+  // ---------------- pine ----------------
+  function pine(o) {
+    const r = rng(o.seed), parts = [], bark = C(0x7a4f2c), barkD = C(0x3b2716);
+    parts.push(trunk(r, .32, .62, 4.6, bark, barkD, 1), flare(r, .95, 2));
+    const N = 5;
+    for (let i = 0; i < N; i++) {
+      const by = 3.5 + i * 1.25, h = 4.2 - i * .55, rad = 2.6 - i * .5 + (r() - .5) * .15;
+      const g = prep(new THREE.ConeGeometry(rad, h, 8, 1));
+      const pa = g.attributes.position;
+      for (let v = 0; v < pa.count; v++) { // jagged drooping skirt: every other base vertex hangs lower and flares out
+        const x = pa.getX(v), y = pa.getY(v), z = pa.getZ(v);
+        if (y < -h / 2 + 1e-3 && Math.hypot(x, z) > .01) { const k = Math.round(Math.atan2(z, x) / (Math.PI / 4)); if (k & 1) pa.setXYZ(v, x * 1.12, y - .32, z * 1.12); }
+      }
+      jitter(g, .22, 10 + i); put(g, { pos: [0, by + h / 2, 0], rot: [0, r() * 6, 0] });
+      const base = C(0x1d5a2b).lerp(C(0x2f8a3e), i / (N - 1)).offsetHSL((r() - .5) * .03, 0, 0), dk = base.clone().multiplyScalar(.74), lt = base.clone().multiplyScalar(1.35);
+      parts.push(paint(g, (c, x, y) => c.copy(dk).lerp(lt, clamp((y - by) / h, 0, 1))));
+    }
+    return parts;
+  }
+  function snowpine(o) { // pine whose upward-facing surfaces are snow
+    const parts = pine(o), out = [];
+    for (const g of parts) { g.computeVertexNormals(); const n = g.attributes.normal, p = g.attributes.position, col = g.attributes.color, c = new THREE.Color();
+      for (let i = 0; i < p.count; i++) { if (p.getY(i) > 3.4 && n.getY(i) > .1) { c.setRGB(col.getX(i), col.getY(i), col.getZ(i)).lerp(C(0xf4f8fc), clamp((n.getY(i) + .05) * 3, 0, 1));col.setXYZ(i, c.r, c.g, c.b); } }
+      out.push(g); }
+    return out;
+  }
+  // ---------------- oak (round canopy of overlapping blobs) ----------------
+  function oak(o) {
+    const r = rng(o.seed), parts = [], bark = C(0x7b5532), barkD = C(0x3e2a18), leaf = C(0x3f9a3f);
+    parts.push(trunk(r, .4, .7, 4.8, bark, barkD, 1), flare(r, 1.05, 2));
+    for (let i = 0; i < 3; i++) { const a = r() * 6.28 + i * 2.1, from = new THREE.Vector3(0, 3.6 + i * .3, 0), to = new THREE.Vector3(Math.cos(a) * 1.7, 5.4 + r() * .8, Math.sin(a) * 1.7); parts.push(branch(from, to, .24, .12, bark)); }
+    const blobs = [[0, 7.6, 0, 2.2]];
+    for (let i = 0; i < 7; i++) { const a = i / 7 * 6.28 + r() * .6, s = 1.5 + r() * 1.1; blobs.push([Math.cos(a) * s, 5.9 + r() * 1.7, Math.sin(a) * s, 1.4 + r() * .8]); }
+    for (const [x, y, z, rad] of blobs) {
+      const g = prep(new THREE.IcosahedronGeometry(rad, o.detail === 0 ? 0 : 1)); jitter(g, rad * .3, 20); put(g, { pos: [x, y, z], rot: [r() * 3, r() * 3, 0], scl: [1, .85, 1] });
+      const base = leaf.clone().offsetHSL((r() - .5) * .05, (r() - .5) * .08, (r() - .5) * .06), dk = base.clone().multiplyScalar(.68), lt = base.clone().multiplyScalar(1.3);
+      parts.push(paint(g, (c, px, py) => c.copy(dk).lerp(lt, clamp((py - 4.5) / 5.2, 0, 1))));
+    }
+    return parts;
+  }
+  // ---------------- birch (white bark with dark marks, airy yellow-green leaves) ----------------
+  function birch(o) {
+    const r = rng(o.seed), parts = [], g0 = prep(new THREE.CylinderGeometry(.22, .36, 6.6, 6, 3)); jitter(g0, .05, 1); put(g0, { pos: [0, 3.3, 0], rot: [0, r() * 6, 0] });
+    parts.push(paint(g0, (c, x, y) => c.set(0xece8dc).lerp(C(0xb5ae9c), clamp(1 - y / 2.5, 0, 1) * .6)));
+    for (let i = 0; i < 9; i++) { const y = .6 + r() * 5.4, a = r() * 6.28, rd = .3 - y * .01, m = prep(new THREE.BoxGeometry(.26 + r() * .2, .1 + r() * .08, .06)); put(m, { pos: [Math.cos(a) * rd, y, Math.sin(a) * rd], rot: [0, -a + 1.57, 0] }); parts.push(paint(m, c => c.set(0x2a2622))); }
+    parts.push(branch(new THREE.Vector3(0, 5, 0), new THREE.Vector3(1.2, 6.4, .3), .12, .06, C(0xd8d3c4)), branch(new THREE.Vector3(0, 4.4, 0), new THREE.Vector3(-1.1, 5.9, -.4), .1, .05, C(0xd8d3c4)));
+    const base = C(0x7fae3f);
+    for (let i = 0; i < 6; i++) { const a = i / 6 * 6.28 + r(), s = r() * 1.3, rad = 1 + r() * .6, x = Math.cos(a) * s, y = 6.4 + r() * 2, z = Math.sin(a) * s;
+      const g = prep(new THREE.IcosahedronGeometry(rad, o.detail === 0 ? 0 : 1)); jitter(g, rad * .3, 30); put(g, { pos: [x, y, z], rot: [r() * 3, r() * 3, 0], scl: [1, .8, 1] });
+      const b = base.clone().offsetHSL((r() - .5) * .05, 0, (r() - .5) * .08); parts.push(paint(g, (c, px, py) => c.copy(b).multiplyScalar(.8).lerp(b.clone().multiplyScalar(1.15), clamp((py - 5.4) / 3.5, 0, 1)))); }
+    return parts;
+  }
+  // ---------------- palm (bent trunk, drooping fronds, coconuts) ----------------
+  function palm(o) {
+    const r = rng(o.seed), parts = [], phi = r() * 6.28, lean = .12 + r() * .16, p =new THREE.Vector3(0, 0, 0), seg = 8, len = .95;
+    for (let i = 0; i < seg; i++) {
+      const a = lean * (i / (seg - 1)) * 1.3, d = new THREE.Vector3(Math.sin(a) * Math.cos(phi), Math.cos(a), Math.sin(a) * Math.sin(phi)), rb = .4 - i * .03, rt = .4 - (i + 1) * .03;
+      const g = prep(new THREE.CylinderGeometry(rt, rb, len, 7)); put(g, { pos: [p.x + d.x * len / 2, p.y + d.y * len / 2, p.z + d.z * len / 2], quat: along(UP, d) });
+      parts.push(paint(g, c => c.set(i % 2 ? 0x8a6a45 : 0x7a5a38))); p.addScaledVector(d, len);
+    }
+    for (let k = 0; k < 10; k++) { // fronds: chained leaf plates that curve downward
+      const yaw = k / 10 * 6.28 + r() * .3, fp = p.clone(); let pitch = .6 + r() * .25;
+      for (let j = 0; j < 4; j++) {
+        const d = new THREE.Vector3(Math.cos(pitch) * Math.cos(yaw), Math.sin(pitch), Math.cos(pitch) * Math.sin(yaw)), l = 1.5 - j * .12;
+        const g = prep(new THREE.BoxGeometry(1.05 - j * .2, .05, l)); put(g, { pos: [fp.x + d.x * l / 2, fp.y + d.y * l / 2, fp.z + d.z * l / 2], quat: along(FWD, d) });
+        const gc = C(0x2f8f3a).lerp(C(0x7fc24a), j / 3); parts.push(paint(g, c => c.copy(gc))); fp.addScaledVector(d, l); pitch -= .42 + r() * .1;
+      }
+    }
+    for (let i = 0; i < 3; i++) { const a = i * 2.1, g = prep(new THREE.IcosahedronGeometry(.24, 0)); put(g, { pos: [p.x + Math.cos(a) * .3, p.y - .25, p.z + Math.sin(a) * .3] }); parts.push(paint(g, c => c.set(0x5a3b1f))); }
+    return parts;
+  }
+  // ---------------- dead tree ----------------
+  function dead(o) {
+    const r = rng(o.seed), parts = [], bark = C(0x6f655a), barkD = C(0x3a342d);
+    parts.push(trunk(r, .26, .55, 5.6, bark, barkD, 1), flare(r, .9, 2));
+    for (let i = 0; i < 6; i++) {
+      const a = r() * 6.28 + i, y = 2.4 + i * .5, from = new THREE.Vector3(0, y, 0), to = new THREE.Vector3(Math.cos(a) * (1.4 + r()), y + .9 + r() * 1.1, Math.sin(a) * (1.4 + r()));
+      parts.push(branch(from, to, .2, .08, bark));
+      const mid = from.clone().lerp(to, .6), tip = to.clone().add(new THREE.Vector3(Math.cos(a + .8) * .8, .7 + r() * .5, Math.sin(a + .8) * .8)); parts.push(branch(mid, tip, .1, .04, barkD));
+    }
+    return parts;
+  }
+
+  const builders = { pine, snowpine, oak, birch, palm, dead };
+  const info = { // envelope at scale 1: height, canopy base height, canopy radius (at its widest), trunk radius
+    pine: { height: 10.5, canopyBase: 3.5, canopyR: 2.6, trunkR: .6 }, snowpine: { height: 10.5, canopyBase: 3.5, canopyR: 2.8, trunkR: .6 },
+    oak: { height: 9.8, canopyBase: 4.6, canopyR: 3.6, trunkR: .7 }, birch: { height: 8.8, canopyBase: 5.4, canopyR: 2.4, trunkR: .36 },
+    palm: { height: 8.5, canopyBase: 7.2, canopyR: 3.6, trunkR: .34 }, dead: { height: 6.8, canopyBase: 2.4, canopyR: 2.4, trunkR: .55 },
+  };
+  const geometry = (type, o) => { if (!builders[type]) throw new Error('TreeKit: unknown type ' + type + ' (use ' + Object.keys(builders).join(', ') + ')'); return merge(builders[type](o || {})); };
+  const material = () => new THREE.MeshLambertMaterial({ vertexColors: true });
+  function mesh(type, o) { const m = new THREE.Mesh(geometry(type, o), material()); m.castShadow = true; m.receiveShadow = true; return m; }
+  // forest: placements [{x,y,z,s,ry}] -> InstancedMesh per variant (variants stop the forest looking cloned).
+  // slots[k] = {mesh, index} tells you which instance placement k became (handy for per-tree effects like fading).
+  function scatter(type, placements, o) {
+    o = o || {}; const variants = o.variants || 4, mat = o.material || material(), groups = [], slots = new Array(placements.length), meshes = [];
+    for (let v = 0; v < variants; v++) groups.push([]);
+    placements.forEach((pl, k) => groups[k % variants].push(k));
+    const m4 = new THREE.Matrix4(), q = new THREE.Quaternion(), e = new THREE.Euler();
+    groups.forEach((ids, v) => {
+      if (!ids.length) return; const im = new THREE.InstancedMesh(geometry(type, { seed: v + 1, detail: o.detail }), mat, ids.length); im.castShadow = im.receiveShadow = true;
+      ids.forEach((k, idx) => { const pl = placements[k], s = pl.s || 1; q.setFromEuler(e.set(0, pl.ry || 0, 0)); m4.compose(new THREE.Vector3(pl.x, pl.y || 0, pl.z), q, new THREE.Vector3(s, s, s)); im.setMatrixAt(idx, m4); slots[k] = { mesh: im, index: idx }; });
+      meshes.push(im);
+    });
+    return { meshes, slots };
+  }
+  return { types: Object.keys(builders), info, geometry, material, mesh, scatter };
+})();
+
+// ================= setup =================
+const $ = id => document.getElementById(id);
+const V3 = THREE.Vector3;
+const rnd = (a, b) => a + Math.random() * (b - a);
+const clamp = (x, a, b) => Math.max(a, Math.min(b, x));
+const renderer = new THREE.WebGLRenderer({ antialias: true });
+renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+renderer.setSize(innerWidth, innerHeight);
+renderer.shadowMap.enabled = true;
+renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+renderer.xr.enabled = true;
+renderer.xr.setReferenceSpaceType('local-floor');
+document.body.appendChild(renderer.domElement);
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(0x000000);
+const FOG = 0.12;
+scene.fog = new THREE.FogExp2(0x000000, FOG);
+const camera = new THREE.PerspectiveCamera(72, innerWidth / innerHeight, 0.03, 200);
+camera.rotation.order = 'YXZ';
+const rig = new THREE.Group(); scene.add(rig); rig.add(camera);
+const SPAWN = new V3(0, 0, 3.0);
+rig.position.copy(SPAWN);
+camera.position.set(0, 1.5, 0);
+
+// ================= night sky =================
+scene.add(new THREE.HemisphereLight(0x7a8ab8, 0x140f0a, 1.0));
+const moonLight = new THREE.DirectionalLight(0xb8c8ff, 2.0);
+moonLight.position.set(-6, 12, -8); moonLight.castShadow = true;
+moonLight.shadow.mapSize.set(1024, 1024);
+Object.assign(moonLight.shadow.camera, { left: -6, right: 6, top: 6, bottom: -6, near: 1, far: 40 });
+moonLight.shadow.normalBias = 0.03;
+scene.add(moonLight); scene.add(moonLight.target);
+const rimL = new THREE.DirectionalLight(0x3bf0ff, 0.6); rimL.position.set(4, 3, 5); scene.add(rimL);
+{
+  const n = 1400, p = new Float32Array(n * 3);
+  for (let i = 0; i < n; i++) { const v = new V3().randomDirection(); v.y = Math.abs(v.y) * 0.9 + 0.1; v.normalize().multiplyScalar(90); p.set([v.x, v.y, v.z], i * 3); }
+  const g = new THREE.BufferGeometry(); g.setAttribute('position', new THREE.BufferAttribute(p, 3));
+  scene.add(new THREE.Points(g, new THREE.PointsMaterial({ color: 0xcfd8ff, size: 0.35, fog: false })));
+  const c = document.createElement('canvas'); c.width = c.height = 256; const x = c.getContext('2d');
+  const gr = x.createRadialGradient(128, 128, 30, 128, 128, 128); gr.addColorStop(0, 'rgba(200,215,255,.5)'); gr.addColorStop(1, 'rgba(0,0,0,0)');
+  x.fillStyle = gr; x.fillRect(0, 0, 256, 256);
+  x.fillStyle = '#e8eeff'; x.beginPath(); x.arc(128, 128, 34, 0, 7); x.fill();
+  x.fillStyle = 'rgba(150,160,190,.5)'; for (const [a, b, r] of [[118, 120, 8], [140, 136, 6], [126, 146, 5], [142, 114, 4]]) { x.beginPath(); x.arc(a, b, r, 0, 7); x.fill(); }
+  const moon = new THREE.Sprite(new THREE.SpriteMaterial({ map: new THREE.CanvasTexture(c), fog: false, depthWrite: false }));
+  moon.position.set(-30, 45, -60); moon.scale.setScalar(22); scene.add(moon);
+}
+
+// ================= forest + colliders =================
+const colliders = []; // {t:'cyl',x,z,r,top} | {t:'sph',c,r}
+const WORLD_R = 26;
+function floorTex() {
+  const c = document.createElement('canvas'); c.width = c.height = 512; const x = c.getContext('2d');
+  x.fillStyle = '#1c1711'; x.fillRect(0, 0, 512, 512);
+  for (let i = 0; i < 260; i++) { const r = 8 + Math.random() * 40; x.fillStyle = `rgba(${30 + Math.random() * 25 | 0},${45 + Math.random() * 35 | 0},${18 + Math.random() * 15 | 0},.35)`; x.beginPath(); x.arc(Math.random() * 512, Math.random() * 512, r, 0, 7); x.fill(); }
+  for (let i = 0; i < 900; i++) { x.fillStyle = `rgba(${60 + Math.random() * 40 | 0},${45 + Math.random() * 30 | 0},25,.5)`; x.fillRect(Math.random() * 512, Math.random() * 512, 3, 1.5); }
+  const t = new THREE.CanvasTexture(c); t.wrapS = t.wrapT = THREE.RepeatWrapping; t.repeat.set(10, 10); t.colorSpace = THREE.SRGBColorSpace; return t;
+}
+const ground = new THREE.Mesh(new THREE.CircleGeometry(40, 64), new THREE.MeshLambertMaterial({ map: floorTex() }));
+ground.rotation.x = -Math.PI / 2; ground.receiveShadow = true; scene.add(ground);
+const clearOf = (x, z, r) => Math.hypot(x - SPAWN.x, z - SPAWN.z + 0.5) > r;
+const treeMat = TreeKit.material(); treeMat.color.set(0x56665a);
+const placements = { pine: [], dead: [] };
+for (let i = 0; i < 95; i++) {
+  const a = Math.random() * Math.PI * 2, r = 2 + Math.pow(Math.random(), 0.8) * 25;
+  const p = { x: Math.cos(a) * r, y: -0.1, z: Math.sin(a) * r, s: rnd(0.55, 1.1), ry: Math.random() * 6.3 };
+  if (!clearOf(p.x, p.z, 3.2)) continue;
+  (Math.random() < 0.22 ? placements.dead : placements.pine).push(p);
+}
+// the big tree (secret up top) + two close climbing trees
+const BIG = { x: -3.6, y: -0.1, z: -1.2, s: 1.45, ry: 0.4 };
+placements.pine.push(BIG, { x: 3.0, y: -0.1, z: 0.2, s: 0.75, ry: 2 });
+placements.dead.push({ x: 2.6, y: -0.1, z: 5.6, s: 0.7, ry: 1 });
+for (const k in placements) {
+  TreeKit.scatter(k, placements[k], { variants: 4 }).meshes.forEach(m => { m.material = treeMat; m.frustumCulled = false; m.castShadow = true; scene.add(m); });
+  const inf = TreeKit.info[k];
+  for (const p of placements[k]) colliders.push({ t: 'cyl', x: p.x, z: p.z, r: inf.trunkR * p.s * 0.55, top: inf.height * p.s * 0.75, tree: true });
+}
+// boulders you can climb
+const rockM = new THREE.MeshLambertMaterial({ color: 0x45454c, flatShading: true });
+function rock(x, z, s, collide) {
+  const m = new THREE.Mesh(new THREE.DodecahedronGeometry(s, 1), rockM);
+  const p = m.geometry.attributes.position; for (let i = 0; i < p.count; i++) p.setXYZ(i, p.getX(i) * (1 + Math.sin(i * 7.1) * 0.08), p.getY(i) * (1 + Math.sin(i * 3.3) * 0.08), p.getZ(i) * (1 + Math.cos(i * 5.7) * 0.08));
+  m.geometry.computeVertexNormals();
+  m.position.set(x, s * 0.35, z); m.castShadow = m.receiveShadow = true; scene.add(m);
+  if (collide) colliders.push({ t: 'sph', c: m.position.clone(), r: s * 0.95 });
+}
+rock(-1.8, 5.2, 0.9, true); rock(2.2, -2.6, 1.2, true); rock(-5.5, 3.5, 0.7, true); rock(5.5, 4.5, 1.0, true);
+for (let i = 0; i < 30; i++) { const a = Math.random() * 6.3, r = 1.5 + Math.random() * 14; rock(Math.cos(a) * r, Math.sin(a) * r, rnd(0.05, 0.25), false); }
+// glowing mushrooms + grass
+const mushStem = new THREE.MeshLambertMaterial({ color: 0xd8d0c0 });
+const mushCap = new THREE.MeshStandardMaterial({ color: 0x2ad8c8, emissive: 0x18b0a8, emissiveIntensity: 1.3, roughness: .5 });
+const capGeo = new THREE.SphereGeometry(0.03, 10, 6, 0, 6.3, 0, 1.6), stemGeo = new THREE.CylinderGeometry(0.008, 0.012, 0.05, 6);
+for (let i = 0; i < 40; i++) {
+  const a = Math.random() * 6.3, r = 1 + Math.random() * 9, g = new THREE.Group();
+  g.add(new THREE.Mesh(stemGeo, mushStem)).position.y = 0.025;
+  const cap = new THREE.Mesh(capGeo, mushCap); cap.position.y = 0.05; g.add(cap);
+  g.position.set(Math.cos(a) * r + SPAWN.x * 0.3, 0, Math.sin(a) * r + SPAWN.z * 0.3); g.scale.setScalar(rnd(0.6, 1.6)); scene.add(g);
+}
+{
+  const blade = new THREE.ConeGeometry(0.012, 0.15, 3); blade.translate(0, 0.07, 0);
+  const n = 900, im = new THREE.InstancedMesh(blade, new THREE.MeshLambertMaterial({ color: 0x24361c }), n), m = new THREE.Matrix4(), q = new THREE.Quaternion(), e = new THREE.Euler();
+  for (let i = 0; i < n; i++) { const a = Math.random() * 6.3, r = 0.5 + Math.random() * 14; e.set(rnd(-.4, .4), Math.random() * 6, rnd(-.4, .4)); q.setFromEuler(e); m.compose(new V3(Math.cos(a) * r, 0, Math.sin(a) * r + 1.5), q, new V3(1, rnd(0.6, 1.4), 1)); im.setMatrixAt(i, m); }
+  im.frustumCulled = false; scene.add(im);
+}
+// drifting black fog banks
+const puffT = (() => {
+  const c = document.createElement('canvas'); c.width = c.height = 128; const x = c.getContext('2d');
+  const gr = x.createRadialGradient(64, 64, 0, 64, 64, 64); gr.addColorStop(0, 'rgba(6,6,9,.95)'); gr.addColorStop(.5, 'rgba(4,4,6,.6)'); gr.addColorStop(1, 'rgba(0,0,0,0)');
+  x.fillStyle = gr; x.fillRect(0, 0, 128, 128); return new THREE.CanvasTexture(c);
+})();
+const fogPuffs = [];
+for (let i = 0; i < 50; i++) {
+  const sp = new THREE.Sprite(new THREE.SpriteMaterial({ map: puffT, transparent: true, depthWrite: false, opacity: rnd(0.4, 0.8), fog: false }));
+  const a = Math.random() * 6.3, r = 3 + Math.random() * 12; sp.position.set(Math.cos(a) * r, rnd(0.1, 1.0), Math.sin(a) * r);
+  sp.scale.setScalar(rnd(1.5, 3.5)); sp.userData = { a, r, sp: rnd(-0.04, 0.04), y: sp.position.y };
+  scene.add(sp); fogPuffs.push(sp);
+}
+// void wisps
+const wisps = [];
+for (let i = 0; i < 14; i++) {
+  const s = new THREE.Mesh(new THREE.OctahedronGeometry(0.03 + Math.random() * 0.03), new THREE.MeshBasicMaterial({ color: 0x7ff6ff, fog: false }));
+  s.userData = { a: Math.random() * 6.3, r: 1.5 + Math.random() * 6, y: 0.4 + Math.random() * 2, sp: rnd(0.05, 0.15) };
+  scene.add(s); wisps.push(s);
+}
+
+// ================= materials (from the player model) =================
+const M = (color, o = {}) => new THREE.MeshStandardMaterial(Object.assign({ color, roughness: .75 }, o));
+function furTex() {
+  const c = document.createElement('canvas'); c.width = c.height = 256; const x = c.getContext('2d');
+  x.fillStyle = '#808080'; x.fillRect(0, 0, 256, 256);
+  for (let i = 0; i < 2600; i++) { const px = Math.random() * 256, py = Math.random() * 256, l = 4 + Math.random() * 7, v = 90 + Math.random() * 90 | 0; x.strokeStyle = `rgb(${v},${v},${v})`; x.lineWidth = 1 + Math.random(); x.beginPath(); x.moveTo(px, py); x.lineTo(px + (Math.random() - .5) * 3, py + l); x.stroke(); }
+  const t = new THREE.CanvasTexture(c); t.wrapS = t.wrapT = THREE.RepeatWrapping; t.repeat.set(2, 3); t.colorSpace = THREE.SRGBColorSpace; return t;
+}
+function muscleTex() {
+  const c = document.createElement('canvas'); c.width = 128; c.height = 256; const x = c.getContext('2d');
+  x.fillStyle = '#8a1a1a'; x.fillRect(0, 0, 128, 256);
+  for (let i = 0; i < 70; i++) { const px = Math.random() * 128; x.strokeStyle = Math.random() < .5 ? '#c43a3a' : '#5a0e10'; x.lineWidth = 1 + Math.random() * 3; x.beginPath(); x.moveTo(px, 0); x.bezierCurveTo(px + rnd(-10, 10), 80, px + rnd(-10, 10), 170, px + rnd(-6, 6), 256); x.stroke(); }
+  x.fillStyle = 'rgba(240,220,200,.5)'; x.fillRect(0, 0, 128, 10); x.fillRect(0, 246, 128, 10); // tendons
+  const t = new THREE.CanvasTexture(c); t.wrapS = THREE.RepeatWrapping; t.repeat.set(3, 1); t.colorSpace = THREE.SRGBColorSpace; return t;
+}
+const furT = furTex();
+const fur = M(0x4a3a30, { map: furT, roughness: .95 });
+const furDark = M(0x2e231c, { map: furT, roughness: .95 });
+const faceM = M(0xb88a6e, { roughness: .6 });
+const faceDark = M(0x8f664f, { roughness: .6 });
+const palmM = M(0x6a4d3d, { roughness: .7 });
+const boneM = M(0xeee4cc, { roughness: .45 });
+const muscleM = M(0xffffff, { map: muscleTex(), roughness: .35, metalness: .05, emissive: 0x220000 });
+const paintM = M(0x3bf0ff, { emissive: 0x3bf0ff, emissiveIntensity: 1.4, roughness: .4 });
+const ropeM = M(0x6b5536, { roughness: .95 });
+const black = M(0x0a0a0a, { roughness: .2 });
+
+const all = [];
+function mesh(geo, mat, parent, x = 0, y = 0, z = 0) { const m = new THREE.Mesh(geo, mat); m.position.set(x, y, z); m.castShadow = true; m.receiveShadow = true; parent.add(m); return m; }
+const grp = (parent, x = 0, y = 0, z = 0) => { const g = new THREE.Group(); g.position.set(x, y, z); parent.add(g); return g; };
+const sph = (r, mat, parent, x, y, z, sx = 1, sy = 1, sz = 1, seg = 24) => { const m = mesh(new THREE.SphereGeometry(r, seg, Math.round(seg * .7)), mat, parent, x, y, z); m.scale.set(sx, sy, sz); return m; };
+function limb(r, len, mat, parent) { const g = new THREE.CapsuleGeometry(r, len, 6, 12); g.translate(0, -len / 2, 0); return mesh(g, mat, parent); }
+
+// ================= your monke body (first person, no head, NO ARMS) =================
+const torso = grp(scene);
+sph(0.26, fur, torso, 0, 0.02, 0, 1.0, 1.05, 0.88, 32);
+sph(0.19, faceM, torso, 0, -0.03, 0.11, 0.85, 0.9, 0.55);
+for (const sx of [-1, 1]) sph(0.11, faceDark, torso, sx * 0.09, 0.1, 0.16, 1, 0.75, 0.45);
+sph(0.26, furDark, torso, 0, 0.17, -0.06, 1.45, 0.7, 0.9);
+for (let i = 0; i < 3; i++) { const s = mesh(new THREE.BoxGeometry(0.014, 0.13, 0.01), paintM, torso, -0.06 + i * 0.04, 0.03, 0.228 - Math.abs(i - 1) * 0.006); s.rotation.set(-0.2, 0, -0.35); }
+const wrapM = M(0x8a6a48, { roughness: .95 });
+const wrap = mesh(new THREE.TorusGeometry(0.245, 0.04, 8, 30), wrapM, torso, 0, -0.15, 0); wrap.rotation.x = Math.PI / 2; wrap.scale.set(1, 0.86, 0.9);
+const cord = mesh(new THREE.TorusGeometry(0.15, 0.006, 5, 36), ropeM, torso, 0, 0.25, 0.04); cord.rotation.x = Math.PI / 2 - 0.5;
+for (let i = 0; i < 7; i++) { const a = (i - 3) * 0.32; const t = mesh(new THREE.ConeGeometry(0.014, 0.055 + (i === 3 ? 0.03 : 0), 7), i === 3 ? paintM : boneM, torso, Math.sin(a) * 0.15, 0.2 - Math.cos(a) * 0.02, 0.04 + Math.cos(a) * 0.14); t.rotation.set(Math.PI - 0.5, 0, 0); }
+// stumps where the arms SHOULD be
+const stumps = [];
+for (const sx of [-1, 1]) { const s = sph(0.09, furDark, torso, sx * 0.25, 0.14, 0, 0.8, 0.9, 0.9); stumps.push(s); }
+const legs = [];
+for (const sx of [-1, 1]) {
+  const hp = grp(torso, sx * 0.12, -0.2, 0.02); limb(0.085, 0.1, fur, hp);
+  const kn = grp(hp, 0, -0.16, 0); limb(0.075, 0.07, fur, kn);
+  const an = grp(kn, 0, -0.13, 0); sph(0.07, palmM, an, 0, -0.01, 0.04, 0.9, 0.55, 1.35);
+  legs.push({ hp, kn, sx });
+}
+
+// ================= arms that GROW: bones -> muscle -> skin =================
+const lathe = (pts) => new THREE.LatheGeometry(pts.map(([r, y]) => new THREE.Vector2(r, y)), 16);
+const BONE_G = lathe([[0.001, 0], [0.03, -0.015], [0.022, -0.06], [0.014, -0.2], [0.014, -0.8], [0.022, -0.94], [0.03, -0.985], [0.001, -1]]);
+const MUSC_G = lathe([[0.001, 0], [0.048, -0.03], [0.072, -0.3], [0.066, -0.62], [0.044, -0.95], [0.001, -1]]);
+const FUR_G = lathe([[0.001, 0], [0.084, -0.03], [0.094, -0.35], [0.09, -0.7], [0.082, -0.97], [0.001, -1]]);
+function segment(rMul) {
+  const g = new THREE.Group(); scene.add(g);
+  const b = new THREE.Mesh(BONE_G, boneM), m = new THREE.Mesh(MUSC_G, muscleM), f = new THREE.Mesh(FUR_G, fur);
+  for (const x of [b, m, f]) { x.castShadow = true; g.add(x); }
+  m.scale.set(rMul, 1, rMul); f.scale.set(rMul, 1, rMul);
+  return { g, b, m, f, rMul };
+}
+function buildHand(parent, palmR, fingR, palmMat, fingMat, sx, claws) {
+  const h = grp(parent); const fingers = [];
+  sph(palmR, palmMat, h, 0, -0.06, 0, 0.62, 0.95, 1.08, 16);
+  if (claws) sph(0.07, fur, h, sx * 0.012, -0.045, 0, 0.55, 0.85, 1.02, 16);
+  const fz = [0.048, 0.016, -0.016, -0.046], fl = [0.06, 0.066, 0.062, 0.05];
+  for (let i = 0; i < 4; i++) {
+    const f = grp(h, 0, -0.06 - palmR * 0.85, fz[i] * (palmR / 0.075 * 0.6 + 0.4));
+    sph(fingR * 1.05, fingMat, f, 0, 0.004, 0, 1, 1, 1, 10);
+    limb(fingR, fl[i] * 0.45, fingMat, f);
+    const f2 = grp(f, 0, -fl[i] * 0.55, 0); limb(fingR * 0.9, fl[i] * 0.38, fingMat, f2);
+    if (claws) { const c = mesh(new THREE.ConeGeometry(0.009, 0.03, 6), black, f2, -sx * 0.006, -fl[i] * 0.45 - 0.012, 0); c.rotation.z = sx * 0.4; }
+    fingers.push({ f, f2 });
+  }
+  const th = grp(h, -sx * 0.025, -0.05, 0.065); th.rotation.set(0.9, 0, -sx * 0.3);
+  limb(fingR, 0.035, fingMat, th); const th2 = grp(th, 0, -0.05, 0); limb(fingR * 0.9, 0.028, fingMat, th2);
+  return { h, fingers, sx };
+}
+function makeArm(side) { // side: -1 left, +1 right (x direction)
+  const A = { side, grown: false, g: -1, sounds: 0 };
+  A.up = segment(1); A.fo = segment(1.1);
+  A.handRoot = new THREE.Group(); scene.add(A.handRoot);
+  const orient = grp(A.handRoot); orient.rotation.x = Math.PI / 2 + 0.25;
+  const inner = grp(orient, 0, 0.055, 0);
+  const sx = -side; // hand builder: sx=+1 means left-side hand
+  A.hBone = buildHand(inner, 0.028, 0.008, boneM, boneM, sx, false);
+  A.hMus = buildHand(inner, 0.06, 0.016, muscleM, muscleM, sx, false);
+  A.hSkin = buildHand(inner, 0.075, 0.02, palmM, palmM, sx, true);
+  // rope + paint band at the wrist (shows with the skin)
+  A.band = grp(A.handRoot); A.band.position.z = 0.07;
+  mesh(new THREE.TorusGeometry(0.06, 0.01, 6, 20), ropeM, A.band); mesh(new THREE.TorusGeometry(0.064, 0.005, 6, 20), paintM, A.band, 0, 0, 0.018);
+  A.wrist = new V3(); A.hand = new V3(); A.handQ = new THREE.Quaternion(); A.curl = 0.6;
+  setVisible(A, false);
+  return A;
+}
+function setVisible(A, v) { for (const o of [A.up.g, A.fo.g, A.handRoot]) o.visible = v; }
+const arms = { L: makeArm(-1), R: makeArm(1) };
+const growSeq = (A, dt) => {
+  if (A.g < 0 || A.grown) return;
+  A.g = Math.min(1, A.g + dt / 4.0);
+  const g = A.g, k = (a, b) => clamp((g - a) / (b - a), 0, 1);
+  const pop = f => f * (1 + 0.18 * Math.sin(f * Math.PI * 3) * (1 - f));
+  // 1) bones crawl out of the shoulder, down to the fingers
+  A.up.b.scale.y = k(0, 0.14); A.fo.b.scale.y = k(0.14, 0.26);
+  A.hBone.h.scale.setScalar(Math.max(0.001, k(0.26, 0.33)));
+  // 2) muscle wraps the bones
+  const mu = pop(k(0.36, 0.62)); A.up.m.scale.set(mu, k(0.36, 0.45), mu); A.fo.m.scale.set(mu * 1.1, k(0.4, 0.5), mu * 1.1);
+  A.hMus.h.scale.setScalar(Math.max(0.001, pop(k(0.48, 0.64))));
+  // 3) skin + fur grows over it
+  const sk = pop(k(0.68, 0.94)); A.up.f.scale.set(sk, k(0.66, 0.72), sk); A.fo.f.scale.set(sk * 1.1, k(0.68, 0.74), sk * 1.1);
+  A.hSkin.h.scale.setScalar(Math.max(0.001, pop(k(0.8, 0.97)))); A.band.scale.setScalar(Math.max(0.001, k(0.9, 1)));
+  for (const s of [A.up, A.fo]) { s.m.visible = s.m.scale.y > 0.01; s.f.visible = s.f.scale.y > 0.01; }
+  // sounds + particles at each stage
+  const pts = [0.02, 0.08, 0.15, 0.22, 0.28, 0.38, 0.5, 0.7, 0.85, 0.99];
+  while (A.sounds < pts.length && g >= pts[A.sounds]) {
+    const st = pts[A.sounds++], at = (st < 0.14 ? A.up.g.position.clone().lerp(A.elbowW, st / 0.14) : st < 0.33 ? A.elbowW.clone().lerp(A.wrist, clamp((st - 0.14) / 0.19, 0, 1)) : A.wrist.clone());
+    if (st < 0.33) { sfx.crack(); burst(at, 0xf4ecd8, 10); }
+    else if (st < 0.65) { sfx.squish(); burst(at, 0xc22a2a, 14); }
+    else if (st < 0.95) { sfx.fluff(); burst(at, 0x6a5040, 18); }
+    else { sfx.done(); burst(at, 0x3bf0ff, 30); }
+  }
+  if (g >= 1) {
+    A.grown = true; for (const s of [A.up, A.fo]) { s.b.visible = false; s.m.visible = false; } A.hBone.h.visible = false; A.hMus.h.visible = false;
+    onArmGrown(A);
+  }
+};
+function startGrow(A) {
+  setVisible(A, true); A.g = 0; A.sounds = 0;
+  for (const s of [A.up, A.fo]) { s.b.scale.y = 0; s.m.scale.set(0, 0, 0); s.f.scale.set(0, 0, 0); s.m.visible = s.f.visible = s.b.visible = true; }
+  for (const h of [A.hBone, A.hMus, A.hSkin]) { h.h.scale.setScalar(0.001); h.h.visible = true; } A.band.scale.setScalar(0.001);
+  stumps[A.side < 0 ? 0 : 1].visible = false;
+}
+
+// two-bone arm: shoulder -> elbow -> wrist
+const L1 = 0.31, L2 = 0.29, DOWN = new V3(0, -1, 0);
+const _a = new V3(), _b = new V3(), _c = new V3(), _q = new THREE.Quaternion();
+function solveArm(A, S, W, outward, back) {
+  _a.subVectors(W, S); let d = _a.length(); const dir = _a.clone().divideScalar(d || 1);
+  let l1 = L1, l2 = L2;
+  if (d > (L1 + L2) * 0.995) { const k = d / ((L1 + L2) * 0.995); l1 *= k; l2 *= k; d = (l1 + l2) * 0.995; }
+  d = Math.max(d, Math.abs(l1 - l2) + 0.02);
+  const a = (l1 * l1 - l2 * l2 + d * d) / (2 * d), h = Math.sqrt(Math.max(0, l1 * l1 - a * a));
+  const pole = new V3(0, -1, 0).addScaledVector(outward, 0.8).addScaledVector(back, 0.5);
+  pole.addScaledVector(dir, -pole.dot(dir)).normalize();
+  const E = S.clone().addScaledVector(dir, a).addScaledVector(pole, h);
+  A.elbowW = E;
+  place(A.up, S, E); place(A.fo, E, W);
+}
+function place(seg, from, to) {
+  _b.subVectors(to, from); const len = _b.length();
+  seg.g.position.copy(from); seg.g.quaternion.setFromUnitVectors(DOWN, _b.divideScalar(len || 1)); seg.g.scale.set(1, len, 1);
+}
+function curlHand(A, c) {
+  for (const H of [A.hBone, A.hMus, A.hSkin]) H.fingers.forEach(({ f, f2 }, i) => { f.rotation.z = -H.sx * c * (1 + i * 0.08); f2.rotation.z = -H.sx * c * 1.2; });
+}
+
+// ================= headbutt buttons =================
+const buttons = [];
+function labelTex(txt, col) {
+  const c = document.createElement('canvas'); c.width = 512; c.height = 160; const x = c.getContext('2d');
+  x.font = '900 64px system-ui,sans-serif'; x.textAlign = 'center'; x.textBaseline = 'middle';
+  x.shadowColor = col; x.shadowBlur = 24; x.fillStyle = col; x.fillText(txt, 256, 62);
+  x.font = '700 38px system-ui,sans-serif'; x.shadowBlur = 0; x.fillStyle = '#fff'; x.fillText('HEADBUTT ME 🦍', 256, 128);
+  const t = new THREE.CanvasTexture(c); t.colorSpace = THREE.SRGBColorSpace; return t;
+}
+function makeButton(side, x, label) {
+  const B = { side, used: false, press: 0 };
+  B.g = grp(scene, x, 0, SPAWN.z - 0.75);
+  // twisted wooden totem post
+  const post = mesh(new THREE.CylinderGeometry(0.07, 0.11, 1, 8), M(0x3e2c1e, { roughness: 1, flatShading: true }), B.g, 0, 0.5, 0); B.post = post;
+  for (let i = 0; i < 3; i++) mesh(new THREE.TorusGeometry(0.085, 0.012, 5, 14), ropeM, B.g, 0, 0.3 + i * 0.22, 0).rotation.x = Math.PI / 2;
+  B.top = grp(B.g, 0, 1, 0);
+  const housing = mesh(new THREE.CylinderGeometry(0.13, 0.15, 0.08, 20), M(0x4a4a52, { flatShading: true, roughness: .9 }), B.top); housing.rotation.x = Math.PI / 2;
+  for (let i = 0; i < 6; i++) { const t = mesh(new THREE.ConeGeometry(0.018, 0.07, 6), boneM, B.top, Math.cos(i / 6 * 6.28) * 0.15, Math.sin(i / 6 * 6.28) * 0.15, 0.0); t.rotation.z = i / 6 * 6.28 - Math.PI / 2; }
+  B.capMat = M(side < 0 ? 0x3bf0ff : 0xff5a3b, { emissive: side < 0 ? 0x1aa8c8 : 0xc8301a, emissiveIntensity: 1.6, roughness: .3 });
+  B.cap = mesh(new THREE.SphereGeometry(0.1, 24, 12, 0, 6.3, 0, 1.5), B.capMat, B.top, 0, 0, 0.04); B.cap.rotation.x = Math.PI / 2; B.cap.scale.set(1, 0.6, 1);
+  B.light = new THREE.PointLight(side < 0 ? 0x3bf0ff : 0xff5a3b, 0.8, 2.2); B.light.position.set(0, 0, 0.25); B.top.add(B.light);
+  const lab = new THREE.Mesh(new THREE.PlaneGeometry(0.5, 0.156), new THREE.MeshBasicMaterial({ map: labelTex(label, side < 0 ? '#3bf0ff' : '#ff7a4b'), transparent: true, depthWrite: false })); lab.position.set(0, 0.24, 0); B.top.add(lab); B.label = lab;
+  colliders.push({ t: 'cyl', x, z: SPAWN.z - 0.75, r: 0.11, top: 1.1, btn: true });
+  buttons.push(B); return B;
+}
+makeButton(-1, -0.34, '⬅️ LEFT ARM');
+makeButton(1, 0.34, 'RIGHT ARM ➡️');
+let buttonH = 1.42;
+function setButtonHeight(h) { buttonH = h; for (const B of buttons) { B.top.position.y = h; B.post.scale.y = h - 0.05; B.post.position.y = (h - 0.05) / 2; } }
+setButtonHeight(1.42);
+
+// ================= particles =================
+const parts = [], partGeo = new THREE.BoxGeometry(0.014, 0.014, 0.014);
+function burst(pos, color, n, spd = 1) {
+  for (let i = 0; i < n; i++) {
+    if (parts.length > 300) break;
+    const m = new THREE.Mesh(partGeo, new THREE.MeshBasicMaterial({ color })); m.position.copy(pos);
+    m.userData = { v: new V3().randomDirection().multiplyScalar((0.4 + Math.random() * 1.2) * spd), life: 0.5 + Math.random() * 0.6 };
+    scene.add(m); parts.push(m);
+  }
+}
+
+// ================= sounds (made with Web Audio, no files) =================
+let actx = null;
+const sfx = (() => {
+  const ctx = () => (actx ||= new (window.AudioContext || window.webkitAudioContext)());
+  function noise(dur, type, f, q, vol, slide) {
+    const c = ctx(), n = c.currentTime, len = Math.ceil(c.sampleRate * dur), b = c.createBuffer(1, len, c.sampleRate), d = b.getChannelData(0);
+    for (let i = 0; i < len; i++) d[i] = (Math.random() * 2 - 1) * (1 - i / len);
+    const s = c.createBufferSource(); s.buffer = b; const fl = c.createBiquadFilter(); fl.type = type; fl.frequency.setValueAtTime(f, n); if (slide) fl.frequency.exponentialRampToValueAtTime(slide, n + dur); fl.Q.value = q;
+    const g = c.createGain(); g.gain.value = vol; s.connect(fl).connect(g).connect(c.destination); s.start();
+  }
+  function tone(f, dur, type, vol, f2) {
+    const c = ctx(), n = c.currentTime, o = c.createOscillator(), g = c.createGain(); o.type = type; o.frequency.setValueAtTime(f, n); if (f2) o.frequency.exponentialRampToValueAtTime(f2, n + dur);
+    g.gain.setValueAtTime(vol, n); g.gain.exponentialRampToValueAtTime(0.001, n + dur); o.connect(g).connect(c.destination); o.start(); o.stop(n + dur + 0.02);
+  }
+  return {
+    unlock: () => { try { ctx().resume(); } catch (e) { } },
+    crack: () => { try { noise(0.06, 'highpass', 2500, 1, 0.5); tone(rnd(300, 500), 0.05, 'square', 0.08, 120); } catch (e) { } },
+    squish: () => { try { noise(0.35, 'lowpass', 900, 6, 0.6, 200); tone(rnd(90, 130), 0.3, 'sine', 0.2, 50); } catch (e) { } },
+    fluff: () => { try { noise(0.4, 'bandpass', 3000, 0.7, 0.35, 6000); } catch (e) { } },
+    done: () => { try { [523, 659, 784, 1046].forEach((f, i) => setTimeout(() => tone(f, 0.25, 'triangle', 0.15), i * 90)); } catch (e) { } },
+    bonk: () => { try { tone(180, 0.18, 'square', 0.18, 70); noise(0.08, 'lowpass', 800, 1, 0.5); } catch (e) { } },
+    press: () => { try { tone(140, 0.15, 'sine', 0.35, 60); tone(880, 0.2, 'triangle', 0.12); } catch (e) { } },
+    thump: () => { try { tone(110, 0.15, 'sine', 0.45, 45); } catch (e) { } },
+    pat: v => { try { noise(0.05, 'lowpass', 500 + v * 300, 1, Math.min(0.4, v * 0.15)); } catch (e) { } },
+    roar: () => {
+      try {
+        const c = ctx(), n = c.currentTime, f = c.createBiquadFilter(); f.type = 'lowpass'; f.frequency.value = 900; const g = c.createGain();
+        g.gain.setValueAtTime(0.001, n); g.gain.exponentialRampToValueAtTime(0.3, n + 0.1); g.gain.exponentialRampToValueAtTime(0.001, n + 1.5); f.connect(g).connect(c.destination);
+        for (const [t, a, b] of [['sawtooth', 140, 92], ['square', 72, 50]]) { const o = c.createOscillator(); o.type = t; o.frequency.setValueAtTime(a, n); o.frequency.linearRampToValueAtTime(b, n + 1.3); o.connect(f); o.start(); o.stop(n + 1.6); }
+        noise(1.2, 'bandpass', 600, 1, 0.25, 300);
+      } catch (e) { }
+    },
+    hoot: () => { try { tone(420, 0.25, 'sine', 0.2, 380); setTimeout(() => tone(400, 0.45, 'sine', 0.2, 340), 330); } catch (e) { } },
+    sparkle: () => { try { [1046, 1318, 1568, 2093].forEach((f, i) => setTimeout(() => tone(f, 0.3, 'sine', 0.12), i * 70)); } catch (e) { } },
+  };
+})();
+
+// ================= toast (screen + VR) =================
+const vrToastC = document.createElement('canvas'); vrToastC.width = 1024; vrToastC.height = 160;
+const vrToastT = new THREE.CanvasTexture(vrToastC); vrToastT.colorSpace = THREE.SRGBColorSpace;
+const vrToast = new THREE.Mesh(new THREE.PlaneGeometry(0.64, 0.1), new THREE.MeshBasicMaterial({ map: vrToastT, transparent: true, depthTest: false, depthWrite: false }));
+vrToast.renderOrder = 99; vrToast.position.set(0, -0.12, -0.75); camera.add(vrToast); vrToast.visible = false;
+let toastTimer = 0;
+function toast(msg) {
+  $('toast').textContent = msg; $('toast').style.opacity = 1;
+  const x = vrToastC.getContext('2d'); x.clearRect(0, 0, 1024, 160); x.fillStyle = 'rgba(10,6,24,.85)'; x.beginPath(); x.roundRect(8, 8, 1008, 144, 40); x.fill();
+  x.font = '700 48px system-ui,sans-serif'; x.fillStyle = '#fff'; x.textAlign = 'center'; x.textBaseline = 'middle';
+  let fs = 48; while (x.measureText(msg).width > 960 && fs > 22) { fs -= 2; x.font = `700 ${fs}px system-ui,sans-serif`; }
+  x.fillText(msg, 512, 80); vrToastT.needsUpdate = true; vrToast.visible = renderer.xr.isPresenting;
+  toastTimer = Math.max(2.6, msg.split(' ').length / 2.3 + 1.2); // readable at ~138 wpm
+}
+
+// ================= game state =================
+let physicsOn = false, armsCount = 0;
+const vel = new V3();
+function onArmGrown(A) {
+  armsCount++;
+  if (armsCount === 1) { toast(`💪 You grew an arm! Headbutt the other button too`); }
+  else { physicsOn = true; toast('🦍 TWO ARMS! Push the ground to run, grab trees to climb!'); }
+}
+
+// ================= VR input =================
+const vrHands = [0, 1].map(i => {
+  const grip = renderer.xr.getControllerGrip(i), ctrl = renderer.xr.getController(i);
+  rig.add(grip); rig.add(ctrl);
+  const h = { grip, ctrl, side: null, src: null, prevLocal: new V3(), anchored: false, anchor: new V3(), n: new V3(), squeeze: 0 };
+  ctrl.addEventListener('connected', e => { h.src = e.data; h.side = e.data.handedness === 'left' ? 'L' : 'R'; });
+  ctrl.addEventListener('disconnected', () => { h.src = null; h.side = null; });
+  return h;
+});
+function contact(p, r, noBtn) { // returns {n, depth} for the deepest collider the sphere is inside
+  let best = null;
+  if (p.y < r) best = { n: new V3(0, 1, 0), depth: r - p.y };
+  for (const c of colliders) {
+    if (noBtn && c.btn) continue;
+    if (c.t === 'cyl') {
+      if (p.y > c.top + r) continue;
+      const dx = p.x - c.x, dz = p.z - c.z, d = Math.hypot(dx, dz), pen = c.r + r - d;
+      if (pen > 0 && (!best || pen > best.depth)) {
+        if (p.y > c.top) best = { n: new V3(0, 1, 0), depth: c.top + r - p.y };
+        else best = { n: new V3(dx / (d || 1), 0, dz / (d || 1)), depth: pen, c };
+      }
+    } else {
+      _c.subVectors(p, c.c); const d = _c.length(), pen = c.r + r - d;
+      if (pen > 0 && (!best || pen > best.depth)) best = { n: _c.clone().divideScalar(d || 1), depth: pen, c };
+    }
+  }
+  return best;
+}
+const HAND_R = 0.06, HEAD_R = 0.2;
+function snapTurn(a) {
+  camera.getWorldPosition(headW); const p = rig.position.clone().sub(headW).applyAxisAngle(new V3(0, 1, 0), a);
+  rig.position.copy(headW).add(p); rig.rotation.y += a; vel.applyAxisAngle(new V3(0, 1, 0), a);
+  for (const h of vrHands) h.anchored = false;
+}
+function vrStep(dt) {
+  rig.updateMatrixWorld(true);
+  const offs = []; let touching = false;
+  for (const h of vrHands) {
+    if (!h.src || !h.side) continue;
+    const A = arms[h.side]; const local = h.grip.position;
+    const desired = rig.localToWorld(local.clone());
+    const dLocal = local.clone().sub(h.prevLocal).applyQuaternion(rig.quaternion);
+    h.prevLocal.copy(local);
+    const gp = h.src.gamepad;
+    if (gp && h.side === 'R' && gp.axes.length > 2) { const ax = gp.axes[2]; if (Math.abs(ax) > 0.7 && !h.turned) { h.turned = true; snapTurn(ax > 0 ? -Math.PI / 6 : Math.PI / 6); } else if (Math.abs(ax) < 0.3) h.turned = false; }
+    h.squeeze = gp && gp.buttons[1] ? gp.buttons[1].value : (h.src.hand ? 0.4 : 0);
+    if (!physicsOn || !A.grown) { h.anchored = false; continue; }
+    if (h.anchored) {
+      if (dLocal.dot(h.n) > 0.002 || desired.distanceTo(h.anchor) > 0.45) h.anchored = false;
+      else { offs.push(h.anchor.clone().sub(desired)); touching = true; }
+    }
+    if (!h.anchored) {
+      const c = contact(desired, HAND_R);
+      if (c) {
+        h.anchored = true; h.n.copy(c.n); h.anchor.copy(desired).addScaledVector(c.n, c.depth);
+        offs.push(h.anchor.clone().sub(desired)); touching = true;
+        const sp = dLocal.length() / dt; if (sp > 0.6) { sfx.pat(sp); if (c.c && c.c.tree) burst(h.anchor, 0x3a2a1a, 4, 0.5); }
+      }
+    }
+  }
+  if (!physicsOn) return;
+  if (offs.length) {
+    const move = new V3(); offs.forEach(o => move.add(o)); move.divideScalar(offs.length);
+    rig.position.add(move);
+    vel.lerp(move.clone().divideScalar(Math.max(dt, 1e-3)).multiplyScalar(1.15), 0.35);
+    if (vel.length() > 7) vel.setLength(7);
+  } else {
+    vel.y -= 9.8 * dt; vel.multiplyScalar(Math.exp(-0.25 * dt));
+    rig.position.addScaledVector(vel, dt);
+  }
+  bodyCollide();
+}
+const headW = new V3();
+function bodyCollide() {
+  rig.updateMatrixWorld(true); camera.getWorldPosition(headW);
+  const body = headW.clone(); body.y -= 0.22; // body sphere just under the head
+  for (let it = 0; it < 3; it++) {
+    const c = contact(body, HEAD_R + 0.05); if (!c) break;
+    rig.position.addScaledVector(c.n, c.depth); body.addScaledVector(c.n, c.depth);
+    const vn = vel.dot(c.n); if (vn < 0) vel.addScaledVector(c.n, -vn);
+    if (c.n.y > 0.5) vel.multiplyScalar(0.9);
+  }
+  // soft edge of the world
+  const fx = body.x, fz = body.z, d = Math.hypot(fx, fz);
+  if (d > WORLD_R) { rig.position.x -= fx / d * (d - WORLD_R); rig.position.z -= fz / d * (d - WORLD_R); }
+  if (rig.position.y < -3) { rig.position.copy(SPAWN); vel.set(0, 0, 0); }
+}
+
+// ================= PC controls =================
+const keys = {};
+let yaw = 0, pitch = -0.1, dragging = false, lastX = 0, lastY = 0, onGroundPC = true, pcVY = 0, pcY = 1.5, pcSwing = 0;
+addEventListener('keydown', e => { keys[e.code] = true; sfx.unlock(); if (e.code === 'KeyF') pcPound(); if (e.code === 'Space' && armsCount && onGroundPC) { pcVY = 3.8; onGroundPC = false; } });
+addEventListener('keyup', e => keys[e.code] = false);
+renderer.domElement.addEventListener('pointerdown', e => { dragging = true; lastX = e.clientX; lastY = e.clientY; sfx.unlock(); });
+addEventListener('pointerup', () => dragging = false);
+addEventListener('pointermove', e => {
+  if (!dragging || renderer.xr.isPresenting) return;
+  yaw -= (e.clientX - lastX) * 0.005; pitch = clamp(pitch - (e.clientY - lastY) * 0.004, -1.3, 1.2); lastX = e.clientX; lastY = e.clientY;
+});
+let pcPoundT = 0, pcPoundSide = 0;
+function pcPound() { if (armsCount < 2) return; pcPoundT = 0.25; pcPoundSide ^= 1; chestHit(); }
+function pcStep(dt) {
+  camera.rotation.set(pitch, yaw, 0);
+  const f = new V3(-Math.sin(yaw), 0, -Math.cos(yaw)), r = new V3(Math.cos(yaw), 0, -Math.sin(yaw));
+  const mv = new V3();
+  if (keys.KeyW || keys.ArrowUp) mv.add(f); if (keys.KeyS || keys.ArrowDown) mv.sub(f);
+  if (keys.KeyD || keys.ArrowRight) mv.add(r); if (keys.KeyA || keys.ArrowLeft) mv.sub(r);
+  const speed = armsCount === 2 ? 4.2 : armsCount === 1 ? 2.6 : 1.6;
+  if (mv.lengthSq()) { mv.normalize(); rig.position.addScaledVector(mv, speed * dt); pcSwing += dt * (armsCount ? 9 : 6); }
+  // body height: tall while armless (standing), monke crouch with arms
+  const targetY = armsCount === 2 ? 0.95 : 1.45;
+  if (onGroundPC) pcY += (targetY - pcY) * Math.min(1, dt * 3); else { pcVY -= 9.8 * dt; pcY += pcVY * dt; if (pcY <= targetY) { pcY = targetY; onGroundPC = true; sfx.thump(); } }
+  camera.position.y = pcY + (onGroundPC && mv.lengthSq() ? Math.abs(Math.sin(pcSwing)) * 0.04 : 0);
+  // push out of trees and rocks
+  rig.updateMatrixWorld(true); camera.getWorldPosition(headW);
+  const b = headW.clone(); b.y = Math.min(b.y, 0.6);
+  for (let it = 0; it < 3; it++) { const c = contact(b, 0.3, true); if (!c || c.n.y > 0.5) break; rig.position.addScaledVector(c.n, c.depth); b.addScaledVector(c.n, c.depth); }
+  const d = Math.hypot(rig.position.x, rig.position.z); if (d > WORLD_R) rig.position.multiplyScalar(WORLD_R / d);
+  return mv.lengthSq() > 0;
+}
+
+// ================= headbutts, chest pounds, secrets =================
+const prevHead = new V3(); let headSpeed = 0;
+const treeBonks = []; let owlFound = false, goldFound = false;
+function checkHeadbutt(dt) {
+  camera.getWorldPosition(headW);
+  headSpeed = headW.distanceTo(prevHead) / Math.max(dt, 1e-3); prevHead.copy(headW);
+  for (const B of buttons) {
+    if (B.used) continue;
+    const c = B.cap.getWorldPosition(new V3());
+    if (headW.distanceTo(c) < 0.2) {
+      B.used = true; B.press = 1; sfx.press(); sfx.bonk(); burst(c, B.side < 0 ? 0x3bf0ff : 0xff7a4b, 30);
+      B.capMat.emissiveIntensity = 0.2; B.capMat.color.multiplyScalar(0.3); B.light.intensity = 0.1; B.label.material.opacity = 0.25;
+      toast('💥 BONK! Your arm is growing... 🦴 then 🥩 then 🦍');
+      startGrow(arms[B.side < 0 ? 'L' : 'R']);
+    }
+  }
+  // secret: headbutt a tree 3 times
+  for (const c of colliders) {
+    if (!c.tree) continue;
+    const d = Math.hypot(headW.x - c.x, headW.z - c.z);
+    if (d < c.r + 0.34 && headW.y < c.top && headSpeed > 0.5 && (!c.bonkT || performance.now() - c.bonkT > 600)) {
+      c.bonkT = performance.now(); sfx.bonk(); burst(headW.clone().add(new V3(c.x - headW.x, 0, c.z - headW.z).setLength(0.2)), 0x3a2a1a, 12);
+      treeBonks.push(c.bonkT); while (treeBonks.length && c.bonkT - treeBonks[0] > 5000) treeBonks.shift();
+      if (treeBonks.length >= 3 && !owlFound) { owlFound = true; spawnOwl(c); }
+    }
+  }
+}
+// owl that wakes up in the tree you bonked
+function spawnOwl(c) {
+  const g = grp(scene, c.x, 0, c.z); const dir = new V3(headW.x - c.x, 0, headW.z - c.z).normalize();
+  g.position.addScaledVector(dir, c.r + 0.25); g.position.y = Math.min(c.top, 2.6);
+  g.lookAt(headW.x, g.position.y, headW.z);
+  sph(0.12, M(0x5a4430, { roughness: .9 }), g, 0, 0, 0, 1, 1.2, 0.9); sph(0.08, M(0xc8b090), g, 0, -0.02, 0.07, 0.8, 1, 0.5);
+  for (const sx of [-1, 1]) { sph(0.035, M(0xffe14d, { emissive: 0xffb000, emissiveIntensity: 2 }), g, sx * 0.045, 0.06, 0.09); sph(0.015, black, g, sx * 0.045, 0.06, 0.12); mesh(new THREE.ConeGeometry(0.02, 0.06, 4), M(0x5a4430), g, sx * 0.07, 0.16, 0).rotation.z = -sx * 0.3; }
+  mesh(new THREE.ConeGeometry(0.015, 0.04, 4), M(0xe0a020), g, 0, 0.02, 0.12).rotation.x = Math.PI / 2;
+  for (let i = 0; i < 3; i++) { const pc = mesh(new THREE.ConeGeometry(0.035, 0.09, 7), M(0x6a4a2a, { flatShading: true }), scene, c.x + rnd(-.4, .4), 3 + i, c.z + rnd(-.4, .4)); pc.rotation.x = Math.PI; fallers.push({ m: pc, v: 0 }); }
+  sfx.hoot(); toast('🤫 SECRET FOUND! You woke up the Owl of the Fog 🦉');
+}
+const fallers = [];
+// golden void crystal at the top of the biggest tree trunk
+const goldCrystal = mesh(new THREE.OctahedronGeometry(0.08), M(0xffe14d, { emissive: 0xffb000, emissiveIntensity: 2.2, roughness: .1 }), scene);
+const bigC = colliders.find(c => Math.abs(c.x - BIG.x) < 0.01 && Math.abs(c.z - BIG.z) < 0.01);
+goldCrystal.position.set(BIG.x + bigC.r + 0.12, 3.8, BIG.z + 0.0); goldCrystal.scale.y = 1.6;
+const goldLight = new THREE.PointLight(0xffc400, 0.8, 2.5); goldLight.position.copy(goldCrystal.position); scene.add(goldLight);
+function checkGold() {
+  if (goldFound) return;
+  const near = p => p.distanceTo(goldCrystal.position) < 0.2;
+  let hit = near(headW); for (const k of ['L', 'R']) if (arms[k].grown && near(arms[k].hand)) hit = true;
+  if (hit) {
+    goldFound = true; goldCrystal.visible = false; goldLight.intensity = 0; burst(goldCrystal.position, 0xffd84d, 60); sfx.sparkle();
+    paintM.color.set(0xffd84d); paintM.emissive.set(0xffb000);
+    toast('🤫 SECRET FOUND! The Golden Void Crystal! Your war paint is GOLD now ✨');
+  }
+}
+// fun extra: pound your chest with BOTH arms 4 times = ROAR (blows the fog away)
+const pounds = []; let fogBlast = 0, roarCount = 0;
+function chestHit() {
+  sfx.thump(); const p = torso.position.clone().add(new V3(0, 0.05, 0.25).applyQuaternion(torso.quaternion)); burst(p, 0x3bf0ff, 6, 0.6);
+  const now = performance.now(); pounds.push(now); while (pounds.length && now - pounds[0] > 2500) pounds.shift();
+  if (pounds.length >= 4 && arms.L.grown && arms.R.grown) {
+    pounds.length = 0; sfx.roar(); fogBlast = 1; roarCount++;
+    burst(p, 0x3bf0ff, 50, 2); toast(roarCount === 1 ? '🗣️ ROOOAAAR! The fog is scared of you!' : '🗣️ ROAR!');
+  }
+}
+function checkChest(dt) {
+  if (!renderer.xr.isPresenting) return;
+  const front = torso.position.clone().add(new V3(0, 0.05, 0.22).applyQuaternion(torso.quaternion));
+  for (const k of ['L', 'R']) {
+    const A = arms[k]; if (!A.grown) continue;
+    const sp = A.prevHand ? A.hand.distanceTo(A.prevHand) / dt : 0; A.prevHand = (A.prevHand || new V3()).copy(A.hand);
+    const close = A.hand.distanceTo(front) < 0.17;
+    if (close && !A.wasClose && sp > 0.8) chestHit();
+    A.wasClose = close;
+  }
+}
+
+// ================= update body + arms =================
+const tmpQ = new THREE.Quaternion(), fwd = new V3(), right = new V3();
+let bodyYaw = 0;
+function updateBody(dt, t, moving) {
+  camera.getWorldPosition(headW);
+  const camDir = new V3(); camera.getWorldDirection(camDir);
+  const ty = Math.atan2(-camDir.x, -camDir.z);
+  let dy = ty - bodyYaw; while (dy > Math.PI) dy -= Math.PI * 2; while (dy < -Math.PI) dy += Math.PI * 2;
+  bodyYaw += dy * Math.min(1, dt * 6);
+  torso.rotation.set(armsCount ? 0.25 : 0.05, bodyYaw + Math.PI, 0);
+  fwd.set(-Math.sin(bodyYaw), 0, -Math.cos(bodyYaw)); right.set(-fwd.z, 0, fwd.x);
+  torso.position.copy(headW).addScaledVector(fwd, -0.12); torso.position.y -= 0.42;
+  const br = Math.sin(t * 2.1) * 0.006; torso.position.y += br;
+  for (const L of legs) { L.hp.rotation.x = -0.3 + (moving ? Math.sin(t * 9 + L.sx) * 0.4 : 0); L.kn.rotation.x = 0.4; }
+  torso.updateMatrixWorld(true);
+  const back = fwd.clone().negate();
+  for (const k of ['L', 'R']) {
+    const A = arms[k]; if (!A.up.g.visible) continue;
+    const sx = A.side; // -1 left, +1 right in body space
+    const S = torso.localToWorld(new V3(-sx * 0.25, 0.14, 0)); // torso faces back (+PI) so x flips
+    const vh = vrHands.find(h => h.side === k && h.src);
+    if (renderer.xr.isPresenting && vh) {
+      rig.updateMatrixWorld(true);
+      vh.grip.getWorldPosition(A.hand); vh.grip.getWorldQuaternion(A.handQ);
+      if (vh.anchored) A.hand.copy(vh.anchor);
+      A.curl = 0.35 + vh.squeeze * 0.9;
+    } else {
+      // PC: knuckle-walk arms, or swing while walking, or chest pound
+      const swing = moving ? Math.sin(pcSwing + (sx > 0 ? 0 : Math.PI)) : 0;
+      A.hand.copy(headW).addScaledVector(right, sx * 0.3).addScaledVector(fwd, 0.35 + swing * 0.25); A.hand.y = Math.max(0.06, headW.y - 0.82 + Math.max(0, swing) * 0.15);
+      if (pcPoundT > 0 && armsCount === 2 && ((pcPoundSide === 0) === (sx < 0))) { A.hand.copy(torso.localToWorld(new V3(-sx * 0.08, 0.1, 0.3))); }
+      tmpQ.setFromEuler(new THREE.Euler(-0.9, bodyYaw, 0, 'YXZ')); A.handQ.copy(tmpQ);
+      A.curl = 0.9;
+    }
+    A.handRoot.position.copy(A.hand); A.handRoot.quaternion.copy(A.handQ);
+    A.handRoot.updateMatrixWorld(true);
+    A.wrist.copy(A.handRoot.localToWorld(new V3(0, 0, 0.07)));
+    solveArm(A, S, A.wrist, right.clone().multiplyScalar(sx), back);
+    curlHand(A, A.curl);
+  }
+}
+
+// ================= main loop =================
+const clock = new THREE.Clock();
+let T = 0, measured = false, xrT = 0;
+function frame(dt) {
+  T += dt;
+  let moving = false;
+  if (renderer.xr.isPresenting) {
+    xrT += dt;
+    if (!measured && xrT > 1) { measured = true; camera.getWorldPosition(headW); setButtonHeight(clamp(headW.y - rig.position.y - 0.06, 0.8, 1.8)); }
+    vrStep(dt);
+  } else moving = pcStep(dt);
+  updateBody(dt, T, moving);
+  for (const k of ['L', 'R']) growSeq(arms[k], dt);
+  checkHeadbutt(dt); checkChest(dt); checkGold();
+  if (pcPoundT > 0) pcPoundT -= dt;
+  // buttons pulse / press in
+  for (const B of buttons) {
+    if (B.press > 0) { B.press = Math.max(0, B.press - dt * 2); B.cap.position.z = 0.04 - Math.sin(B.press * Math.PI) * 0.05; }
+    if (!B.used) { B.capMat.emissiveIntensity = 1.3 + Math.sin(T * 4 + B.side) * 0.5; B.label.position.y = 0.24 + Math.sin(T * 2) * 0.01; }
+  }
+  for (const f of fogPuffs) { const u = f.userData; u.a += dt * u.sp; f.position.x = Math.cos(u.a) * u.r; f.position.z = Math.sin(u.a) * u.r; f.position.y = u.y + Math.sin(T * 0.4 + u.r) * 0.08; f.material.opacity = (0.4 + Math.sin(u.r) * 0.2) * (1 - fogBlast * 0.9); }
+  for (const s of wisps) { const u = s.userData; u.a += dt * u.sp; s.position.set(Math.cos(u.a) * u.r, u.y + Math.sin(T + u.r) * 0.1, Math.sin(u.a) * u.r + 1.5); s.rotation.y += dt * 2; }
+  mushCap.emissiveIntensity = 1.1 + Math.sin(T * 1.7) * 0.35;
+  goldCrystal.rotation.y += dt * 1.4; goldLight.intensity = goldFound ? 0 : 0.7 + Math.sin(T * 3) * 0.3;
+  if (fogBlast > 0) fogBlast = Math.max(0, fogBlast - dt / 5);
+  scene.fog.density = FOG * (1 - fogBlast * 0.75);
+  for (const f of fallers) { if (f.m.position.y > 0.05) { f.v -= 9.8 * dt; f.m.position.y = Math.max(0.05, f.m.position.y + f.v * dt); if (f.m.position.y === 0.05) sfx.pat(1); } }
+  for (let i = parts.length - 1; i >= 0; i--) {
+    const m = parts[i], u = m.userData; u.life -= dt; u.v.y -= dt * 2.5; m.position.addScaledVector(u.v, dt); m.rotation.x += dt * 8;
+    m.scale.setScalar(Math.max(0.01, u.life * 1.5)); if (u.life <= 0) { scene.remove(m); m.material.dispose(); parts.splice(i, 1); }
+  }
+  if (toastTimer > 0) { toastTimer -= dt; if (toastTimer <= 0) { $('toast').style.opacity = 0; vrToast.visible = false; } }
+  moonLight.position.set(rig.position.x - 6, 12, rig.position.z - 8); moonLight.target.position.set(rig.position.x, 0, rig.position.z);
+}
+renderer.setAnimationLoop(() => { frame(Math.min(clock.getDelta(), 0.05)); renderer.render(scene, camera); });
+addEventListener('resize', () => { camera.aspect = innerWidth / innerHeight; camera.updateProjectionMatrix(); renderer.setSize(innerWidth, innerHeight); });
+
+// ================= enter VR =================
+const btn = $('enter');
+async function setupVR() {
+  if (!navigator.xr || !(await navigator.xr.isSessionSupported('immersive-vr').catch(() => false))) { btn.textContent = '🖥️ No VR here: play on PC below'; return; }
+  btn.disabled = false; btn.textContent = '🥽 ENTER VR';
+  btn.onclick = async () => {
+    sfx.unlock();
+    const s = await navigator.xr.requestSession('immersive-vr', { optionalFeatures: ['local-floor', 'hand-tracking'] });
+    camera.position.set(0, 0, 0); camera.rotation.set(0, 0, 0);
+    await renderer.xr.setSession(s);
+    measured = false; xrT = 0;
+    s.addEventListener('end', () => { camera.position.set(0, pcY, 0); });
+    setTimeout(() => toast('🦍 You have no arms! Headbutt a glowing button'), 1500);
+  };
+}
+setupVR();
+setTimeout(() => toast('🦍 You have no arms! Walk into a glowing button to headbutt it'), 600);
+window.VF = { scene, THREE, frame, vrStep, vrHands, vel, setPhys: v => physicsOn = v, render: () => renderer.render(scene, camera), renderer, camera, rig, arms, buttons, startGrow, keys, setYaw: (y, p) => { yaw = y; pitch = p; }, state: () => ({ armsCount, physicsOn, owlFound, goldFound, roarCount }), chestHit, pcPound };
+</script>
+</body>
+</html>
