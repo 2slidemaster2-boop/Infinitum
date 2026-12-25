@@ -1,0 +1,359 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>Hands 🖐️ finger pattern camera</title>
+<style>
+:root{--ink:#fff6e9;--night:#2a1038;--thumb:#ff5d5d;--index:#ffb02e;--middle:#ffe94a;--ring:#4fe08a;--pinky:#4cc3ff}
+*{box-sizing:border-box;min-width:0}
+[hidden]{display:none!important}
+html,body{margin:0;height:100%;overflow:hidden;background:var(--night);color:var(--ink);font:16px/1.45 ui-rounded,"Nunito","Segoe UI",system-ui,sans-serif}
+video,#draw{position:fixed;inset:0;width:100%;height:100%}
+video{object-fit:cover;background:var(--night)}
+video.mirror{transform:scaleX(-1)}
+#draw{pointer-events:none}
+button{font:inherit;font-weight:800;border:0;border-radius:999px;cursor:pointer;min-height:44px;padding:10px 18px;color:var(--night);background:var(--middle)}
+button:focus-visible{outline:4px solid #fff;outline-offset:3px}
+button:disabled{opacity:.75;cursor:wait}
+#start{position:fixed;inset:0;display:grid;place-content:center;justify-items:center;gap:14px;padding:24px;text-align:center;background:radial-gradient(circle at 50% 30%,#7b2d8e,var(--night) 70%);overflow:auto}
+#start h1{margin:0;font-size:clamp(34px,8vw,56px);line-height:1.05}
+#start p{margin:0;max-width:34em}
+#start .big{font-size:clamp(70px,18vw,120px);line-height:1}
+#go{font-size:22px;padding:16px 34px}
+#msg{min-height:3em;font-weight:700}
+#top{position:fixed;top:max(12px,env(safe-area-inset-top));left:12px;right:12px;display:flex;justify-content:space-between;align-items:center;gap:10px;pointer-events:none}
+#top button{pointer-events:auto}
+#hint{background:rgba(42,16,56,.82);border-radius:999px;padding:9px 16px;font-weight:700}
+#cards{position:fixed;left:12px;right:12px;bottom:max(12px,env(safe-area-inset-bottom));display:flex;justify-content:space-between;gap:12px;pointer-events:none}
+.card{width:min(270px,50%);padding:10px 14px;border-radius:24px;background:rgba(42,16,56,.82);opacity:.45;transition:opacity .2s}
+.card.on{opacity:1}
+.card h2{margin:0;font-size:15px}
+.card .name{font-size:clamp(17px,4.4vw,24px);font-weight:900;line-height:1.15;min-height:1.2em;display:flex;align-items:center}
+.card .which{font-size:13px;min-height:1.45em}
+.fingers{display:flex;align-items:flex-end;gap:6px;height:58px;margin:5px 0}
+.fingers i{flex:1;height:26%;border-radius:99px;background:var(--c);opacity:.3;transition:height .1s,opacity .1s}
+.fingers i.up{opacity:1;box-shadow:0 0 14px var(--c)}
+.pop{position:fixed;font-size:44px;pointer-events:none;animation:pop 1.1s ease-out forwards}
+@keyframes pop{from{transform:translate(-50%,-50%) scale(.3)}25%{opacity:1}to{transform:translate(calc(-50% + var(--x)),calc(-50% + var(--y))) rotate(var(--r)) scale(1.1);opacity:0}}
+@media(max-height:480px){.fingers{height:40px}.card .which{display:none}.card .name{min-height:1.2em}#start .big{display:none}}
+@media(prefers-reduced-motion:reduce){.pop{display:none}.fingers i,.card{transition:none}}
+</style>
+</head>
+<body>
+<video id="cam" playsinline muted></video>
+<canvas id="draw"></canvas>
+
+<div id="top" hidden>
+  <span id="hint" role="status">Show me your hands! 👋</span>
+  <button id="flip" hidden>🔄 Flip camera</button>
+</div>
+<div id="cards" hidden></div>
+
+<main id="start">
+  <div class="big" aria-hidden="true">🖐️</div>
+  <h1>Hands</h1>
+  <p>I look at your hands and tell you which fingers are up. The video stays on your device. Nobody else sees it.</p>
+  <button id="go">📷 Turn on camera</button>
+  <p id="msg" role="status">Tap the button, then tap Allow.</p>
+</main>
+
+<script type="module">
+const LIB = 'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@1.5.0';
+const MODEL = 'https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task';
+const $ = id => document.getElementById(id);
+const cam = $('cam'), canvas = $('draw'), ctx = canvas.getContext('2d');
+
+const FINGERS = ['thumb', 'index', 'middle', 'ring', 'pinky'];
+const css = getComputedStyle(document.documentElement);
+const COLORS = FINGERS.map(f => css.getPropertyValue('--' + f).trim());
+// The 21 dots: 0 is the wrist, then 4 per finger from knuckle to tip.
+const CHAINS = [[0, 1, 2, 3, 4], [5, 6, 7, 8], [9, 10, 11, 12], [13, 14, 15, 16], [17, 18, 19, 20]];
+const PALM = [0, 5, 9, 13, 17, 0];
+
+// Pattern = five digits, thumb first. 1 means the finger is up.
+const NAMES = {
+  '00000': ['✊', 'Fist'], '11111': ['🖐️', 'High five'], '01111': ['4️⃣', 'Four'],
+  '01000': ['☝️', 'Pointing'], '01100': ['✌️', 'Peace'], '01110': ['3️⃣', 'Three'],
+  '10000': ['👍', 'Thumb out'], '11000': ['👆', 'Finger L'], '01001': ['🤘', 'Rock on'],
+  '11001': ['🤟', 'Spidey hand'], '10001': ['🤙', 'Call me'], '00001': ['🤏', 'Pinky promise'],
+  '00111': ['👌', 'OK'], '00100': ['😳', 'Whoa, rude!'], '11100': ['🔱', 'Thumb and two']
+};
+
+/* ---------- reading the fingers ---------- */
+const sub = (a, b) => [a.x - b.x, a.y - b.y, a.z - b.z];
+const dist = (a, b) => Math.hypot(...sub(a, b));
+function bend(a, b, c) { // degrees the joint b is bent, 0 = straight
+  const u = sub(b, a), v = sub(c, b);
+  const cos = (u[0] * v[0] + u[1] * v[1] + u[2] * v[2]) / (Math.hypot(...u) * Math.hypot(...v) || 1);
+  return Math.acos(Math.max(-1, Math.min(1, cos))) * 180 / Math.PI;
+}
+const clamp01 = x => Math.max(0, Math.min(1, x));
+
+// How open each finger is, 0 (curled) to 1 (straight). p = world landmarks, in metres.
+function openness(p) {
+  const palm = dist(p[0], p[9]) || 1;
+  const thumbStraight = clamp01(1 - (bend(p[1], p[2], p[3]) + bend(p[2], p[3], p[4]) - 25) / 70);
+  const thumbAway = clamp01((Math.min(dist(p[4], p[5]), dist(p[4], p[9])) / palm - .3) / .4);
+  const out = [Math.min(thumbStraight, thumbAway)];
+  for (let f = 1; f < 5; f++) {
+    const [k, a, b, tip] = CHAINS[f];
+    const curl = bend(p[k], p[a], p[b]) + bend(p[a], p[b], p[tip]);
+    const reach = dist(p[tip], p[0]) / (dist(p[a], p[0]) || 1);
+    out.push(Math.min(clamp01(1 - (curl - 20) / 130), clamp01((reach - .75) / .5)));
+  }
+  return out;
+}
+
+/* ---------- one tracker per hand ---------- */
+class Hand {
+  constructor(side) {
+    this.side = side;
+    this.open = [0, 0, 0, 0, 0];
+    this.up = [false, false, false, false, false];
+    this.pattern = null; this.waiting = null; this.since = 0; this.seen = -1e9; this.label = null;
+    // Cards match what you see in the mirror: thumbs point at each other.
+    const order = side === 'Left' ? [4, 3, 2, 1, 0] : [0, 1, 2, 3, 4];
+    this.card = document.createElement('section');
+    this.card.className = 'card';
+    this.card.innerHTML = `<h2>${side} hand</h2><div class="fingers" aria-hidden="true">${
+      order.map(f => `<i data-f="${f}" style="--c:var(--${FINGERS[f]})"></i>`).join('')
+    }</div><div class="name"></div><div class="which"></div>`;
+    $('cards').append(this.card);
+    this.bars = [...this.card.querySelectorAll('i')];
+    this.nameEl = this.card.querySelector('.name');
+    this.whichEl = this.card.querySelector('.which');
+    this.show();
+  }
+  update(world, dots, now) {
+    const fresh = now - this.seen > 500;
+    this.seen = now;
+    this.dots = dots;
+    openness(world).forEach((o, f) => {
+      this.open[f] = fresh ? o : this.open[f] + (o - this.open[f]) * .5;
+      // Two different limits, so a half-bent finger does not flicker.
+      this.up[f] = this.open[f] > (this.up[f] && !fresh ? .42 : .58);
+    });
+    const okRing = this.open[1] < .62 && dist(world[4], world[8]) / (dist(world[0], world[9]) || 1) < .35;
+    let pattern = this.up.map(Number).join('');
+    if (okRing && pattern.slice(2) === '111') pattern = '00111';
+    // A pattern counts once it has held still for a moment.
+    if (pattern !== this.waiting) { this.waiting = pattern; this.since = now; }
+    const label = this.nameFor(pattern);
+    if (now - this.since > 120 && (pattern !== this.pattern || label[1] !== this.label?.[1])) {
+      this.pattern = pattern;
+      this.label = label;
+      this.show();
+      party(this, label[0]);
+      dispatchEvent(new CustomEvent('handpattern', { detail: { hand: this.side, pattern, name: label[1] } }));
+    }
+    for (const b of this.bars) {
+      const f = +b.dataset.f;
+      b.style.height = 26 + 74 * this.open[f] + '%';
+      b.classList.toggle('up', this.up[f]);
+    }
+  }
+  nameFor(pattern) {
+    if (pattern === '10000') {
+      const a = this.dots[2], b = this.dots[4];
+      if (Math.abs(b[1] - a[1]) > Math.abs(b[0] - a[0])) return b[1] < a[1] ? ['👍', 'Thumbs up'] : ['👎', 'Thumbs down'];
+    }
+    const n = [...pattern].filter(c => c === '1').length;
+    return NAMES[pattern] || ['🖖', `Mystery sign (${n} up)`];
+  }
+  gone(now) {
+    if (this.pattern !== null && now - this.seen > 400) {
+      this.pattern = this.waiting = this.label = null;
+      this.up.fill(false);
+      this.open.fill(0);
+      for (const b of this.bars) { b.style.height = ''; b.classList.remove('up'); }
+      this.show();
+    }
+  }
+  show() {
+    const on = this.pattern !== null;
+    this.card.classList.toggle('on', on);
+    this.nameEl.textContent = on ? this.label.join(' ') : 'Not here yet';
+    const up = on ? FINGERS.filter((_, f) => this.pattern[f] === '1') : [];
+    this.whichEl.textContent = !on ? '' : up.length === 5 ? 'All 5 fingers up' : up.length ? 'Up: ' + up.join(', ') : 'No fingers up';
+  }
+}
+const hands = { Left: new Hand('Left'), Right: new Hand('Right') };
+
+/* ---------- little emoji burst for each new sign ---------- */
+function party(hand, emoji) {
+  const [x, y] = hand.dots[9];
+  for (let i = 0; i < 5; i++) {
+    const e = document.createElement('span');
+    e.className = 'pop';
+    e.textContent = emoji;
+    e.setAttribute('aria-hidden', 'true');
+    e.style.cssText = `left:${x}px;top:${y}px;--x:${(Math.random() - .5) * 260}px;--y:${-60 - Math.random() * 170}px;--r:${(Math.random() - .5) * 90}deg`;
+    e.onanimationend = () => e.remove();
+    setTimeout(() => e.remove(), 1500);
+    document.body.append(e);
+  }
+}
+
+/* ---------- drawing ---------- */
+let mirrored = true;
+function resize() {
+  const d = Math.min(devicePixelRatio || 1, 2);
+  canvas.width = innerWidth * d;
+  canvas.height = innerHeight * d;
+  ctx.setTransform(d, 0, 0, d, 0, 0);
+  ctx.lineCap = ctx.lineJoin = 'round';
+}
+addEventListener('resize', resize);
+resize();
+
+function toScreen(p) { // same maths as object-fit: cover
+  const s = Math.max(innerWidth / cam.videoWidth, innerHeight / cam.videoHeight);
+  const x = (p.x - .5) * cam.videoWidth * s;
+  return [innerWidth / 2 + (mirrored ? -x : x), innerHeight / 2 + (p.y - .5) * cam.videoHeight * s];
+}
+function line(dots, ids, color, width) {
+  ctx.strokeStyle = color;
+  ctx.lineWidth = width;
+  ctx.beginPath();
+  ids.forEach((i, n) => n ? ctx.lineTo(...dots[i]) : ctx.moveTo(...dots[i]));
+  ctx.stroke();
+}
+function drawHand(hand) {
+  const d = hand.dots;
+  const size = Math.max(3, Math.hypot(d[0][0] - d[9][0], d[0][1] - d[9][1]) / 18);
+  line(d, PALM, 'rgba(42,16,56,.7)', size * 1.9);
+  line(d, PALM, '#fff6e9', size);
+  CHAINS.forEach((ids, f) => {
+    ctx.globalAlpha = hand.up[f] ? 1 : .55;
+    line(d, ids, 'rgba(42,16,56,.7)', size * 2.2);
+    line(d, ids, COLORS[f], size * 1.3);
+    ctx.fillStyle = '#fff';
+    for (const i of ids) {
+      ctx.beginPath();
+      ctx.arc(...d[i], size * (hand.up[f] && i === ids.at(-1) ? 1.7 : .9), 0, 7);
+      ctx.fill();
+    }
+  });
+  ctx.globalAlpha = 1;
+}
+
+/* ---------- the loop ---------- */
+let landmarker, lastFrame = -1, hintText = '';
+function hint(t) { if (t !== hintText) $('hint').textContent = hintText = t; }
+
+function loop() {
+  requestAnimationFrame(loop);
+  if (cam.readyState < 2 || !cam.videoWidth || cam.currentTime === lastFrame) return;
+  lastFrame = cam.currentTime;
+  const now = performance.now();
+  const r = landmarker.detectForVideo(cam, now);
+  ctx.clearRect(0, 0, innerWidth, innerHeight);
+  const found = r.landmarks.map((lm, i) => ({
+    side: r.handedness[i][0].categoryName, score: r.handedness[i][0].score, world: r.worldLandmarks[i], dots: lm.map(toScreen)
+  })).sort((a, b) => b.score - a.score);
+  // If both get the same name, the less certain one takes the other side.
+  if (found.length === 2 && found[0].side === found[1].side) found[1].side = found[0].side === 'Left' ? 'Right' : 'Left';
+  for (const f of found) {
+    hands[f.side].update(f.world, f.dots, now);
+    drawHand(hands[f.side]);
+  }
+  hands.Left.gone(now);
+  hands.Right.gone(now);
+  const total = found.reduce((n, f) => n + [...(hands[f.side].pattern || '')].filter(c => c === '1').length, 0);
+  hint(!found.length ? 'Show me your hands! 👋' : `${total} finger${total === 1 ? '' : 's'} up`);
+}
+
+/* ---------- starting up ---------- */
+const say = t => { $('msg').textContent = t; };
+
+async function openCamera(facing) {
+  cam.srcObject?.getTracks().forEach(t => t.stop());
+  const stream = await navigator.mediaDevices.getUserMedia({
+    audio: false, video: { facingMode: facing, width: { ideal: 1280 }, height: { ideal: 720 } }
+  });
+  const track = stream.getVideoTracks()[0];
+  mirrored = (track.getSettings().facingMode || facing) !== 'environment';
+  cam.classList.toggle('mirror', mirrored);
+  cam.srcObject = stream;
+  track.onended = () => hint('The camera stopped. Reload the page 🔁');
+  await cam.play();
+}
+
+async function loadModel() {
+  const { FilesetResolver, HandLandmarker } = await import(LIB + '/vision_bundle.mjs');
+  const files = await FilesetResolver.forVisionTasks(LIB + '/wasm');
+  const res = await fetch(MODEL);
+  if (!res.ok) throw new Error('model ' + res.status);
+  const size = +res.headers.get('content-length') || 7819105;
+  const parts = [], reader = res.body.getReader();
+  let got = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    parts.push(value);
+    got += value.length;
+    say(`Teaching me what hands look like… ${Math.min(100, Math.round(got / size * 100))}%`);
+  }
+  const bytes = new Uint8Array(await new Blob(parts).arrayBuffer());
+  const make = delegate => HandLandmarker.createFromOptions(files, {
+    baseOptions: { modelAssetBuffer: bytes.slice(), delegate }, runningMode: 'VIDEO', numHands: 2
+  });
+  try { return await make('GPU'); } catch (e) { console.warn('GPU did not work, using CPU', e); return make('CPU'); }
+}
+
+function cameraProblem(e) {
+  if (e.name === 'NotAllowedError') return 'The camera is blocked 🙈 Tap the little lock or camera icon next to the web address, choose Allow, then try again.';
+  if (e.name === 'NotFoundError' || e.name === 'OverconstrainedError') return 'I can’t find a camera here 🔍 Plug one in, or open this page on your phone.';
+  if (e.name === 'NotReadableError') return 'Another app is using the camera. Close it, then try again.';
+  return 'The camera didn’t start. Try again, or open this page in Chrome.';
+}
+
+let facing = 'user';
+$('go').onclick = async () => {
+  $('go').disabled = true;
+  try {
+    if (!navigator.mediaDevices?.getUserMedia) throw new Error('no camera support');
+    say('Waking up the camera… tap Allow if it asks.');
+    await openCamera(facing);
+  } catch (e) {
+    console.warn(e);
+    say(cameraProblem(e));
+    $('go').disabled = false;
+    return;
+  }
+  try {
+    say('Getting ready…');
+    landmarker ??= await loadModel();
+  } catch (e) {
+    console.error(e);
+    cam.srcObject.getTracks().forEach(t => t.stop());
+    say('The hand brain didn’t download 🧠 Check your internet, then try again.');
+    $('go').disabled = false;
+    return;
+  }
+  $('start').hidden = true;
+  $('top').hidden = $('cards').hidden = false;
+  const cams = (await navigator.mediaDevices.enumerateDevices()).filter(d => d.kind === 'videoinput');
+  $('flip').hidden = cams.length < 2;
+  loop();
+};
+
+$('flip').onclick = async () => {
+  $('flip').disabled = true;
+  const old = facing;
+  facing = facing === 'user' ? 'environment' : 'user';
+  try { await openCamera(facing); }
+  catch (e) {
+    console.warn(e);
+    facing = old;
+    await openCamera(facing).catch(err => hint(cameraProblem(err)));
+  }
+  $('flip').disabled = false;
+};
+
+// For later projects: window.HANDS.Left.pattern, or listen for the "handpattern" event.
+window.HANDS = hands;
+</script>
+</body>
+</html>
