@@ -24,6 +24,9 @@ button:disabled{opacity:.75;cursor:wait}
 #msg{min-height:3em;font-weight:700}
 #top{position:fixed;top:max(12px,env(safe-area-inset-top));left:12px;right:12px;display:flex;justify-content:space-between;align-items:center;gap:10px;pointer-events:none}
 #top button{pointer-events:auto}
+#tools{display:flex;flex-wrap:wrap;justify-content:flex-end;gap:8px}
+#cube[aria-pressed=true]{background:#4cc3ff}
+body.cube{touch-action:none;user-select:none;-webkit-user-select:none}
 #hint{background:rgba(42,16,56,.82);border-radius:999px;padding:9px 16px;font-weight:700}
 #cards{position:fixed;left:12px;right:12px;bottom:max(12px,env(safe-area-inset-bottom));display:flex;justify-content:space-between;gap:12px;pointer-events:none}
 .card{width:min(270px,50%);padding:10px 14px;border-radius:24px;background:rgba(42,16,56,.82);opacity:.45;transition:opacity .2s}
@@ -47,7 +50,10 @@ button:disabled{opacity:.75;cursor:wait}
 
 <div id="top" hidden>
   <span id="hint" role="status">Show me your hands! 👋</span>
-  <button id="flip" hidden>🔄 Flip camera</button>
+  <span id="tools">
+    <button id="cube" aria-pressed="false">🧊 Cube</button>
+    <button id="flip" hidden>🔄 Flip</button>
+  </span>
 </div>
 <div id="cards" hidden></div>
 
@@ -61,6 +67,7 @@ button:disabled{opacity:.75;cursor:wait}
 
 <script type="module">
 import { FINGERS, CHAINS, HandReader, sampleColors } from './reader.js?v=2';
+import { Cube } from './cube.js?v=1';
 
 const LIB = 'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@1.5.0';
 const MODEL = 'https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task';
@@ -103,6 +110,7 @@ class Hand {
   }
   get here() { return this.reader.px !== null; }
   see(world, px, colors, now) {
+    this.world = world;
     this.reader.update(world, px, colors, now);
     this.refresh();
   }
@@ -242,16 +250,52 @@ function rightSlot(f) {
   return named;
 }
 
-let landmarker, lastFrame = -1, hintText = '';
+/* ---------- the cube ---------- */
+const cube = new Cube();
+let everGrabbed = false;
+$('cube').onclick = () => {
+  cube.on = !cube.on;
+  cube.reset(innerWidth, innerHeight);
+  everGrabbed = false;
+  $('cube').setAttribute('aria-pressed', cube.on);
+  document.body.classList.toggle('cube', cube.on);
+};
+addEventListener('pointerdown', e => { if (cube.on && !e.target.closest('button')) cube.pointer(e.pointerId, [e.clientX, e.clientY]); });
+addEventListener('pointermove', e => { if (cube.grips.has(e.pointerId)) cube.pointer(e.pointerId, [e.clientX, e.clientY]); });
+for (const t of ['pointerup', 'pointercancel']) addEventListener(t, e => cube.drop(e.pointerId));
+
+function tellCube(now) {
+  for (const h of Object.values(hands)) {
+    if (!h.here) { cube.drop(h.side); continue; }
+    const { up, hidden } = h.reader;
+    cube.hand(h.side, h.dots, h.world, !up.slice(1).some(Boolean), !hidden[0] && !hidden[1], mirrored, now);
+  }
+}
+
+let landmarker, lastFrame = -1, lastTick = 0, hintText = '';
 function hint(t) { if (t !== hintText) $('hint').textContent = hintText = t; }
 
 function loop() {
   requestAnimationFrame(loop);
-  if (cam.readyState < 2 || !cam.videoWidth || cam.currentTime === lastFrame) return;
-  lastFrame = cam.currentTime;
-  const now = performance.now();
-  const r = landmarker.detectForVideo(cam, now);
+  const now = performance.now(), dt = now - lastTick;
+  lastTick = now;
+  const newPicture = cam.readyState >= 2 && cam.videoWidth && cam.currentTime !== lastFrame;
+  if (newPicture) look(now);
+  if (!newPicture && !cube.on) return;
   ctx.clearRect(0, 0, innerWidth, innerHeight);
+  if (cube.on) {
+    cube.step(dt, innerWidth, innerHeight);
+    cube.draw(ctx);
+    everGrabbed ||= cube.held.length > 0;
+  }
+  // Hands go on top, so your fingers look like they are in front of the cube.
+  for (const h of Object.values(hands)) if (h.here) drawHand(h);
+}
+
+// Finds the hands in the newest camera picture.
+function look(now) {
+  lastFrame = cam.currentTime;
+  const r = landmarker.detectForVideo(cam, now);
   const found = r.landmarks.map((lm, i) => ({
     side: r.handedness[i][0].categoryName, score: r.handedness[i][0].score, world: r.worldLandmarks[i], lm,
     px: lm.map(p => [p.x * cam.videoWidth, p.y * cam.videoHeight])
@@ -267,9 +311,9 @@ function loop() {
     seen.add(hand);
   }
   const showing = Object.values(hands).filter(h => { if (!seen.has(h)) h.miss(now); return h.here; });
-  showing.forEach(drawHand);
+  if (cube.on) tellCube(now);
   const total = showing.reduce((n, h) => n + [...(h.pattern || '')].filter(c => c === '1').length, 0);
-  hint(!showing.length ? 'Show me your hands! 👋' : `${total} finger${total === 1 ? '' : 's'} up`);
+  hint(cube.on && !everGrabbed ? 'Pinch the cube to grab it 🤏' : !showing.length ? 'Show me your hands! 👋' : `${total} finger${total === 1 ? '' : 's'} up`);
 }
 
 /* ---------- starting up ---------- */
@@ -363,7 +407,7 @@ $('flip').onclick = async () => {
 };
 
 // For later projects: window.HANDS.Left.pattern, or listen for the "handpattern" event.
-window.HANDS = hands;
+window.HANDS = { ...hands, cube };
 </script>
 </body>
 </html>
